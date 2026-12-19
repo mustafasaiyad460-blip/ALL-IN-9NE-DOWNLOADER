@@ -6,12 +6,15 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ReelRepository
 import com.example.data.ai.GeminiApiService
 import com.example.data.ai.GeminiCallResult
+import com.example.data.ai.GeminiWebSearchResult
 import com.example.data.local.AiNoteEntity
+import com.example.data.local.ApiKeySource
 import com.example.data.local.AppDatabase
 import com.example.data.local.SavedReelEntity
 import com.example.data.local.SecureApiKeyStore
 import com.example.data.local.SettingsStore
 import com.example.data.media.DownloadQueueManager
+import com.example.data.media.GallerySaver
 import com.example.data.media.InstagramUrlParser
 import com.example.data.media.MediaFetcherRepository
 import com.example.domain.AiResultState
@@ -25,6 +28,7 @@ import com.example.domain.MediaFetchState
 import com.example.domain.ReelMetadata
 import com.example.domain.StorageSummary
 import com.example.domain.UrlValidationResult
+import com.example.domain.WebSearchState
 import com.example.util.Formatters
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +41,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -45,8 +50,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsStore = SettingsStore(appContext)
     private val apiKeyStore = SecureApiKeyStore(appContext)
     private val mediaFetcher = MediaFetcherRepository()
-    private val downloadManager = DownloadQueueManager(appContext, repository, viewModelScope)
     private val geminiService = GeminiApiService()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 6)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    private val downloadManager = DownloadQueueManager(
+        context = appContext,
+        repository = repository,
+        scope = viewModelScope,
+        onGallerySaved = { title, success, message ->
+            emitMessage(if (success) "\"$title\" saved directly to Gallery!" else message)
+        }
+    )
 
     val demoReels: List<ReelMetadata> = mediaFetcher.demoReels
 
@@ -65,6 +81,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val downloadTasks: StateFlow<List<DownloadTask>> = downloadManager.tasks
 
     val hasGeminiKey: StateFlow<Boolean> = apiKeyStore.hasKey
+    val keySource: StateFlow<ApiKeySource> = apiKeyStore.keySource
 
     private val _maskedGeminiKey = MutableStateFlow(apiKeyStore.maskedKey())
     val maskedGeminiKey: StateFlow<String> = _maskedGeminiKey.asStateFlow()
@@ -101,9 +118,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _activePlayerReel = MutableStateFlow<SavedReelEntity?>(null)
     val activePlayerReel: StateFlow<SavedReelEntity?> = _activePlayerReel.asStateFlow()
 
-    // AI Tools state
-    private val _selectedAiTool = MutableStateFlow(AiToolType.SUMMARIZER)
+    // AI Tools & Web Search state
+    private val _selectedAiTool = MutableStateFlow(AiToolType.WEB_SEARCH)
     val selectedAiTool: StateFlow<AiToolType> = _selectedAiTool.asStateFlow()
+
+    private val _webSearchQuery = MutableStateFlow("")
+    val webSearchQuery: StateFlow<String> = _webSearchQuery.asStateFlow()
+
+    private val _webSearchState = MutableStateFlow<WebSearchState>(WebSearchState.Idle)
+    val webSearchState: StateFlow<WebSearchState> = _webSearchState.asStateFlow()
 
     private val _selectedAiReelId = MutableStateFlow<Long?>(null)
     val selectedAiReelId: StateFlow<Long?> = _selectedAiReelId.asStateFlow()
@@ -121,13 +144,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _connectionState = MutableStateFlow<GeminiConnectionState>(GeminiConnectionState.Idle)
     val connectionState: StateFlow<GeminiConnectionState> = _connectionState.asStateFlow()
 
-    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 4)
-    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
-
     private var hasAppliedInitialQuality = false
     private var lastAutoPastedClip = ""
 
     init {
+        downloadManager.setAutoSaveToGalleryProvider { settings.value.autoSaveToGallery }
         viewModelScope.launch {
             settingsStore.settingsFlow.first().let { initial ->
                 if (!hasAppliedInitialQuality) {
@@ -147,6 +168,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectTab(tab: AppTab) {
         _currentTab.value = tab
+    }
+
+    fun openAiWebSearch() {
+        _selectedAiTool.value = AiToolType.WEB_SEARCH
+        _currentTab.value = AppTab.AI_TOOLS
     }
 
     fun onUrlInputChanged(newText: String) {
@@ -177,7 +203,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (InstagramUrlParser.looksLikeInstagramUrl(clip)) {
             lastAutoPastedClip = clip
             onUrlInputChanged(clip)
-            emitMessage("Instagram Reel link detected from clipboard")
+            emitMessage("Video / Reel link detected from clipboard")
         }
     }
 
@@ -205,6 +231,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _fetchState.value = MediaFetchState.Success(reel)
     }
 
+    fun sendSearchLinkToDownloader(url: String) {
+        _urlInput.value = url
+        _validation.value = InstagramUrlParser.validateAndClean(url)
+        _currentTab.value = AppTab.HOME
+        fetchPreview(url)
+    }
+
     fun selectFormat(format: DownloadFormat) {
         _selectedFormat.value = format
     }
@@ -215,8 +248,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _validation.value = check
         if (!check.isValid) {
             _fetchState.value = MediaFetchState.Error(
-                title = "Invalid Reel Link",
-                message = check.errorMessage ?: "Please enter a valid Instagram Reel URL.",
+                title = "Invalid Link",
+                message = check.errorMessage ?: "Paste a valid Instagram Reel or direct .mp4 / .mp3 URL.",
                 canUseDemo = !settings.value.demoModeEnabled
             )
             return
@@ -280,11 +313,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelTask(taskId: String) = downloadManager.cancel(taskId)
-
     fun retryTask(taskId: String) = downloadManager.retry(taskId)
-
     fun removeTask(taskId: String) = downloadManager.remove(taskId)
-
     fun clearFinishedTasks() = downloadManager.clearFinished()
 
     // Library actions
@@ -328,14 +358,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveReelToGallery(reel: SavedReelEntity) {
+        val path = reel.localFilePath
+        if (path.isNullOrBlank()) {
+            emitMessage("This is a Demo preview. Use a direct .mp4/.mp3 URL or live backend to save real video to Gallery.")
+            return
+        }
+        val sourceFile = File(path)
+        if (!sourceFile.exists()) {
+            emitMessage("Local file not found on device.")
+            return
+        }
+        viewModelScope.launch {
+            val format = DownloadFormat.fromId(reel.formatId)
+            GallerySaver.saveToGallery(appContext, sourceFile, reel.title, format)
+                .onSuccess { uri ->
+                    repository.updateGalleryUri(reel.id, uri)
+                    emitMessage("Saved \"${reel.title}\" to Gallery!")
+                }
+                .onFailure { err ->
+                    emitMessage(err.localizedMessage ?: "Couldn't save to Gallery.")
+                }
+        }
+    }
+
     fun deleteReel(reel: SavedReelEntity) {
         viewModelScope.launch {
-            if (_activePlayerReel.value?.id == reel.id) {
-                _activePlayerReel.value = null
-            }
-            if (_selectedAiReelId.value == reel.id) {
-                _selectedAiReelId.value = null
-            }
+            if (_activePlayerReel.value?.id == reel.id) _activePlayerReel.value = null
+            if (_selectedAiReelId.value == reel.id) _selectedAiReelId.value = null
             repository.deleteReel(reel)
             emitMessage("Deleted from library")
         }
@@ -349,9 +399,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _currentTab.value = AppTab.AI_TOOLS
     }
 
-    // AI Tools actions
+    // AI Tools & Web Search actions
     fun selectAiTool(tool: AiToolType) {
         _selectedAiTool.value = tool
+    }
+
+    fun updateWebSearchQuery(query: String) {
+        _webSearchQuery.value = query
+    }
+
+    fun runWebSearch(overrideQuery: String? = null) {
+        val query = (overrideQuery ?: _webSearchQuery.value).trim()
+        if (query.isBlank()) {
+            _webSearchState.value = WebSearchState.Error("Enter a topic or video keyword to search the web.")
+            return
+        }
+        _webSearchQuery.value = query
+        val apiKey = apiKeyStore.loadKey()
+        if (apiKey.isBlank()) {
+            _webSearchState.value = WebSearchState.Error(
+                message = "Add your free Gemini API key in Settings (or AI Studio Secrets) to search the live web.",
+                needsApiKey = true
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _webSearchState.value = WebSearchState.Loading
+            when (val res = geminiService.searchWebForVideos(apiKey, query)) {
+                is GeminiWebSearchResult.Success -> {
+                    _webSearchState.value = WebSearchState.Success(
+                        query = query,
+                        summary = res.summary,
+                        sources = res.sources,
+                        latencyMs = res.latencyMs
+                    )
+                }
+                is GeminiWebSearchResult.Failure -> {
+                    _webSearchState.value = WebSearchState.Error(
+                        message = res.message,
+                        needsApiKey = res.needsApiKey
+                    )
+                }
+            }
+        }
     }
 
     fun selectAiReel(reelId: Long?) {
@@ -368,10 +459,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun runSelectedAiTool() {
         val tool = _selectedAiTool.value
-        val selectedReel = savedReels.value.firstOrNull { it.id == _selectedAiReelId.value }
-        val inputContent = _customAiText.value.trim().ifBlank {
-            selectedReel?.caption.orEmpty()
+        if (tool == AiToolType.WEB_SEARCH) {
+            runWebSearch()
+            return
         }
+        val selectedReel = savedReels.value.firstOrNull { it.id == _selectedAiReelId.value }
+        val inputContent = _customAiText.value.trim().ifBlank { selectedReel?.caption.orEmpty() }
 
         if (inputContent.isBlank()) {
             _aiResultState.value = AiResultState.Error(
@@ -407,7 +500,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val detectedCategory = if (tool == AiToolType.AUTO_CATEGORIZER) {
                         geminiService.extractCategoryFromResponse(res.text)
                     } else null
-
                     val targetLang = if (tool == AiToolType.TRANSLATOR) _selectedLanguage.value else null
 
                     if (selectedReel != null) {
@@ -419,7 +511,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             targetLanguage = targetLang
                         )
                     }
-
                     repository.saveAiNote(
                         AiNoteEntity(
                             reelId = selectedReel?.id,
@@ -429,7 +520,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             extraMeta = detectedCategory ?: targetLang
                         )
                     )
-
                     _aiResultState.value = AiResultState.Success(
                         tool = tool,
                         output = res.text,
@@ -438,7 +528,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         reelId = selectedReel?.id,
                         latencyMs = res.latencyMs
                     )
-
                     if (detectedCategory != null && selectedReel != null) {
                         emitMessage("Tagged as $detectedCategory")
                     }
@@ -467,14 +556,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         apiKeyStore.saveKey(trimmed)
         _maskedGeminiKey.value = apiKeyStore.maskedKey()
         _connectionState.value = GeminiConnectionState.Idle
-        emitMessage(if (trimmed.isNotEmpty()) "Gemini API key saved securely" else "Gemini API key removed")
+        emitMessage(if (trimmed.isNotEmpty()) "Gemini API key saved securely" else "Custom key removed")
     }
 
     fun clearGeminiApiKey() {
         apiKeyStore.clearKey()
-        _maskedGeminiKey.value = ""
+        _maskedGeminiKey.value = apiKeyStore.maskedKey()
         _connectionState.value = GeminiConnectionState.Idle
-        emitMessage("Gemini API key cleared")
+        emitMessage(
+            if (apiKeyStore.keySource.value == ApiKeySource.APP_SECRET) {
+                "Custom key cleared (using built-in secret)"
+            } else {
+                "Gemini API key cleared"
+            }
+        )
     }
 
     fun testGeminiConnection(overrideKey: String? = null) {
@@ -505,6 +600,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoPasteClipboard(enabled: Boolean) {
         viewModelScope.launch { settingsStore.setAutoPasteClipboard(enabled) }
+    }
+
+    fun setAutoSaveToGallery(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setAutoSaveToGallery(enabled)
+            emitMessage(if (enabled) "Auto-save to Gallery enabled" else "Auto-save to Gallery disabled")
+        }
     }
 
     fun setDemoModeEnabled(enabled: Boolean) {

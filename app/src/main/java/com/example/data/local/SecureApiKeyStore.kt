@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.example.BuildConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,14 +14,25 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+enum class ApiKeySource {
+    CUSTOM_SAVED,
+    APP_SECRET,
+    MISSING
+}
+
 /**
  * Encrypts the user-supplied Gemini API key locally with Android Keystore AES-256-GCM
  * before persisting ciphertext + IV in private SharedPreferences.
+ * If no custom key is saved in Settings, automatically falls back to BuildConfig.GEMINI_API_KEY
+ * injected from AI Studio's Secrets panel (ignoring blank or placeholder values).
  */
 class SecureApiKeyStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val _hasKey = MutableStateFlow(loadKey().isNotBlank())
     val hasKey: StateFlow<Boolean> = _hasKey.asStateFlow()
+
+    private val _keySource = MutableStateFlow(resolveSource())
+    val keySource: StateFlow<ApiKeySource> = _keySource.asStateFlow()
 
     fun saveKey(apiKey: String) {
         val trimmed = apiKey.trim()
@@ -36,15 +48,21 @@ class SecureApiKeyStore(context: Context) {
                 .remove(KEY_FALLBACK)
                 .apply()
         } else {
-            // Fallback only if hardware/software Keystore fails in constrained test environments
             prefs.edit()
                 .putString(KEY_FALLBACK, Base64.encodeToString(trimmed.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
                 .apply()
         }
-        _hasKey.value = true
+        refreshState()
     }
 
+    /** Returns the active Gemini API key (custom saved key first, then BuildConfig secret). */
     fun loadKey(): String {
+        val custom = loadCustomSavedKey()
+        if (custom.isNotBlank()) return custom
+        return loadBuildConfigSecret()
+    }
+
+    fun loadCustomSavedKey(): String {
         val cipherText = prefs.getString(KEY_CIPHER, null)
         val ivText = prefs.getString(KEY_IV, null)
         if (!cipherText.isNullOrBlank() && !ivText.isNullOrBlank()) {
@@ -57,6 +75,23 @@ class SecureApiKeyStore(context: Context) {
             }.getOrDefault("")
         }
         return ""
+    }
+
+    private fun loadBuildConfigSecret(): String {
+        val raw = runCatching { BuildConfig.GEMINI_API_KEY }.getOrDefault("").trim()
+        if (raw.isEmpty() || raw.equals(PLACEHOLDER_KEY, ignoreCase = true)) return ""
+        return raw
+    }
+
+    private fun resolveSource(): ApiKeySource = when {
+        loadCustomSavedKey().isNotBlank() -> ApiKeySource.CUSTOM_SAVED
+        loadBuildConfigSecret().isNotBlank() -> ApiKeySource.APP_SECRET
+        else -> ApiKeySource.MISSING
+    }
+
+    private fun refreshState() {
+        _keySource.value = resolveSource()
+        _hasKey.value = _keySource.value != ApiKeySource.MISSING
     }
 
     fun maskedKey(): String {
@@ -75,7 +110,7 @@ class SecureApiKeyStore(context: Context) {
             .remove(KEY_IV)
             .remove(KEY_FALLBACK)
             .apply()
-        _hasKey.value = false
+        refreshState()
     }
 
     private fun getOrCreateSecretKey(): SecretKey {
@@ -122,5 +157,6 @@ class SecureApiKeyStore(context: Context) {
         const val ANDROID_KEYSTORE = "AndroidKeyStore"
         const val KEY_ALIAS = "all_in_one_download_gemini_key"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val PLACEHOLDER_KEY = "MY_GEMINI_API_KEY"
     }
 }

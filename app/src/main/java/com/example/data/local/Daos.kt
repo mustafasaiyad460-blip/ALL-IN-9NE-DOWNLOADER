@@ -41,6 +41,9 @@ interface SavedReelDao {
     @Query("UPDATE saved_reels SET aiTranslation = :translation, aiTranslatedLanguage = :language WHERE id = :id")
     suspend fun updateTranslation(id: Long, translation: String, language: String)
 
+    @Query("UPDATE saved_reels SET galleryUri = :galleryUri WHERE id = :id")
+    suspend fun updateGalleryUri(id: Long, galleryUri: String)
+
     @Query("DELETE FROM saved_reels WHERE id = :id")
     suspend fun deleteById(id: Long)
 

@@ -111,6 +111,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     val recentAiNotes by viewModel.recentAiNotes.collectAsStateWithLifecycle()
     val downloadTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
     val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
+    val keySource by viewModel.keySource.collectAsStateWithLifecycle()
     val maskedGeminiKey by viewModel.maskedGeminiKey.collectAsStateWithLifecycle()
     val storageSummary by viewModel.storageSummary.collectAsStateWithLifecycle()
 
@@ -126,6 +127,8 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     val activePlayerReel by viewModel.activePlayerReel.collectAsStateWithLifecycle()
 
     val selectedAiTool by viewModel.selectedAiTool.collectAsStateWithLifecycle()
+    val webSearchQuery by viewModel.webSearchQuery.collectAsStateWithLifecycle()
+    val webSearchState by viewModel.webSearchState.collectAsStateWithLifecycle()
     val selectedAiReelId by viewModel.selectedAiReelId.collectAsStateWithLifecycle()
     val customAiText by viewModel.customAiText.collectAsStateWithLifecycle()
     val selectedLanguage by viewModel.selectedLanguage.collectAsStateWithLifecycle()
@@ -263,6 +266,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onRemoveTask = viewModel::removeTask,
                                 onClearFinishedTasks = viewModel::clearFinishedTasks,
                                 onOpenDownloads = { viewModel.selectTab(AppTab.DOWNLOADS) },
+                                onOpenAiWebSearch = viewModel::openAiWebSearch,
                                 onConfirmDuplicate = viewModel::confirmDuplicateDownload,
                                 onViewExistingDuplicate = viewModel::viewExistingDuplicate,
                                 onDismissDuplicate = viewModel::dismissDuplicateDialog
@@ -281,6 +285,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onRenameReel = viewModel::renameReel,
                                 onDeleteReel = viewModel::deleteReel,
                                 onAnalyzeWithAi = viewModel::analyzeReelWithAi,
+                                onSaveToGallery = viewModel::saveReelToGallery,
                                 onCopyCaption = { caption ->
                                     Formatters.copyToClipboard(context, "Reel Caption", caption)
                                     viewModel.emitMessage("Caption copied to clipboard")
@@ -293,11 +298,16 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 savedReels = savedReels,
                                 recentNotes = recentAiNotes,
                                 selectedTool = selectedAiTool,
+                                webSearchQuery = webSearchQuery,
+                                webSearchState = webSearchState,
                                 selectedReelId = selectedAiReelId,
                                 customText = customAiText,
                                 selectedLanguage = selectedLanguage,
                                 aiResultState = aiResultState,
                                 onSelectTool = viewModel::selectAiTool,
+                                onWebSearchQueryChanged = viewModel::updateWebSearchQuery,
+                                onRunWebSearch = viewModel::runWebSearch,
+                                onUseSearchLink = viewModel::sendSearchLinkToDownloader,
                                 onSelectReel = viewModel::selectAiReel,
                                 onCustomTextChanged = viewModel::updateCustomAiText,
                                 onSelectLanguage = viewModel::selectLanguage,
@@ -313,6 +323,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                             AppTab.SETTINGS -> SettingsScreen(
                                 settings = settings,
                                 hasGeminiKey = hasGeminiKey,
+                                keySource = keySource,
                                 maskedGeminiKey = maskedGeminiKey,
                                 connectionState = connectionState,
                                 storageSummary = storageSummary,
@@ -322,6 +333,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onSetDarkMode = viewModel::setDarkMode,
                                 onSetDefaultQuality = viewModel::setDefaultQuality,
                                 onSetAutoPaste = viewModel::setAutoPasteClipboard,
+                                onSetAutoSaveToGallery = viewModel::setAutoSaveToGallery,
                                 onSetDemoMode = viewModel::setDemoModeEnabled,
                                 onSaveBackendUrl = viewModel::saveBackendBaseUrl,
                                 onClearCache = viewModel::clearCache,

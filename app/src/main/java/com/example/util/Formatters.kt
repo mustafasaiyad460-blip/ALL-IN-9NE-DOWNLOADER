@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import androidx.core.content.FileProvider
 import com.example.R
 import com.example.data.local.SavedReelEntity
@@ -69,30 +70,54 @@ object Formatters {
         return item?.coerceToText(context)?.toString()?.trim()?.takeIf { it.isNotBlank() }
     }
 
+    fun openUrlInBrowser(context: Context, url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
+
     fun shareReel(context: Context, reel: SavedReelEntity) {
         val format = DownloadFormat.fromId(reel.formatId)
         val localFile = reel.localFilePath?.let { File(it) }?.takeIf { it.exists() }
-        val shareIntent = if (localFile != null) {
-            val uri = FileProvider.getUriForFile(
-                context,
-                "${context.packageName}.fileprovider",
-                localFile
-            )
-            Intent(Intent.ACTION_SEND).apply {
-                type = format.mimeType
-                putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_TEXT, "${reel.title} (${reel.creatorHandle})\n\n${reel.caption}")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        } else {
-            Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(
-                    Intent.EXTRA_TEXT,
-                    "${reel.title} by ${reel.creatorHandle}\n${reel.canonicalUrl}\n\n${reel.caption}"
+        val galleryUri = reel.galleryUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+        val shareIntent = when {
+            localFile != null -> {
+                val uri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    localFile
                 )
+                Intent(Intent.ACTION_SEND).apply {
+                    type = format.mimeType
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    putExtra(Intent.EXTRA_TEXT, "${reel.title} (${reel.creatorHandle})\n\n${reel.caption}")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            galleryUri != null -> {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = format.mimeType
+                    putExtra(Intent.EXTRA_STREAM, galleryUri)
+                    putExtra(Intent.EXTRA_TEXT, "${reel.title} (${reel.creatorHandle})\n\n${reel.caption}")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            else -> {
+                Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(
+                        Intent.EXTRA_TEXT,
+                        "${reel.title} by ${reel.creatorHandle}\n${reel.canonicalUrl}\n\n${reel.caption}"
+                    )
+                }
             }
         }
-        context.startActivity(Intent.createChooser(shareIntent, "Share Reel"))
+        runCatching {
+            context.startActivity(Intent.createChooser(shareIntent, "Share Video"))
+        }
     }
 }

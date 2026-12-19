@@ -29,18 +29,31 @@ object InstagramUrlParser {
         "s"
     )
 
+    private val DIRECT_MEDIA_EXTENSIONS = setOf("mp4", "m4v", "webm", "mov", "mp3", "m4a", "wav")
+
     private val REEL_PATH_REGEX = Regex("^/(reel|reels|p|tv|share/reel)/([A-Za-z0-9_-]{5,32})/?.*$")
+
+    fun isDirectMediaUrl(url: String): Boolean {
+        return runCatching {
+            val uri = URI(url.trim())
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "https" && scheme != "http") return false
+            val path = uri.rawPath?.lowercase() ?: return false
+            val ext = path.substringAfterLast('.', "")
+            ext in DIRECT_MEDIA_EXTENSIONS
+        }.getOrDefault(false)
+    }
 
     fun validateAndClean(rawInput: String): UrlValidationResult {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
             return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Paste a public Instagram Reel URL to get started."
+                errorMessage = "Paste an Instagram Reel or direct HD video (.mp4 / .mp3) URL."
             )
         }
 
-        // Extract first URL if the user pasted a whole Instagram share caption
+        // Extract first URL if the user pasted a whole share caption
         val urlCandidate = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
             .find(trimmed)
             ?.value
@@ -66,19 +79,32 @@ object InstagramUrlParser {
         if (scheme != "https" && scheme != "http") {
             return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Only standard http/https Instagram Reel links are supported."
+                errorMessage = "Only standard http/https links are supported."
             )
         }
 
         val host = uri.host?.lowercase() ?: ""
-        if (host !in ALLOWED_HOSTS) {
+        val path = uri.rawPath ?: ""
+
+        // Allow direct public media URLs (.mp4, .mp3, .webm, etc.) so real HD downloads work straight to Gallery
+        if (isDirectMediaUrl(urlCandidate)) {
+            val filename = path.substringAfterLast('/').substringBefore('?').ifBlank { "media_${urlCandidate.hashCode()}" }
+            val cleanId = filename.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
             return UrlValidationResult(
-                isValid = false,
-                errorMessage = "Please paste a link from instagram.com or instagr.am."
+                isValid = true,
+                canonicalUrl = urlCandidate,
+                shortcode = cleanId.ifBlank { "direct" },
+                isDirectMedia = true
             )
         }
 
-        val path = uri.rawPath ?: ""
+        if (host !in ALLOWED_HOSTS) {
+            return UrlValidationResult(
+                isValid = false,
+                errorMessage = "Paste a public instagram.com Reel link or a direct .mp4 / .mp3 video URL."
+            )
+        }
+
         val match = REEL_PATH_REGEX.matchEntire(path)
             ?: return UrlValidationResult(
                 isValid = false,
@@ -88,7 +114,6 @@ object InstagramUrlParser {
         val kindSegment = match.groupValues[1].lowercase()
         val shortcode = match.groupValues[2]
 
-        // Detect and list stripped tracking parameters
         val removedParams = mutableListOf<String>()
         val query = uri.rawQuery
         if (!query.isNullOrBlank()) {

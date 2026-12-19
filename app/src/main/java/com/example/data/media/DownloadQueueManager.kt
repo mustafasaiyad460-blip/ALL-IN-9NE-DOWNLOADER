@@ -18,21 +18,30 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 class DownloadQueueManager(
     private val context: Context,
     private val repository: ReelRepository,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val onGallerySaved: (title: String, success: Boolean, message: String) -> Unit = { _, _, _ -> }
 ) {
+    // High-throughput pooled OkHttp client for fast, resilient HD downloads
     private val httpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
@@ -40,6 +49,11 @@ class DownloadQueueManager(
 
     private var activeJob: Job? = null
     private var activeTaskId: String? = null
+    private var autoSaveToGalleryProvider: () -> Boolean = { true }
+
+    fun setAutoSaveToGalleryProvider(provider: () -> Boolean) {
+        autoSaveToGalleryProvider = provider
+    }
 
     fun enqueue(metadata: ReelMetadata, format: DownloadFormat): DownloadTask {
         val task = DownloadTask(
@@ -116,9 +130,10 @@ class DownloadQueueManager(
             val savedEntity = if (task.metadata.isDemo || streamUrl.isNullOrBlank()) {
                 runDemoDownload(task)
             } else {
-                runRealHttpDownload(task, streamUrl)
+                runRealHttpDownloadWithRetry(task, streamUrl)
             }
             val insertedId = repository.saveReel(savedEntity)
+            val savedToGallery = !savedEntity.galleryUri.isNullOrBlank()
             updateTask(task.id) {
                 it.copy(
                     status = DownloadStatus.COMPLETED,
@@ -126,7 +141,15 @@ class DownloadQueueManager(
                     bytesDownloaded = savedEntity.fileSizeBytes,
                     totalBytes = savedEntity.fileSizeBytes,
                     speedBytesPerSec = 0L,
-                    savedReelId = insertedId
+                    savedReelId = insertedId,
+                    savedToGallery = savedToGallery
+                )
+            }
+            if (savedToGallery) {
+                onGallerySaved(
+                    savedEntity.title,
+                    true,
+                    "Saved directly to Gallery (AllInOneDownload)"
                 )
             }
         } catch (_: CancellationException) {
@@ -148,12 +171,12 @@ class DownloadQueueManager(
 
     private suspend fun runDemoDownload(task: DownloadTask): SavedReelEntity {
         val total = task.metadata.estimatedSizeBytes(task.format)
-        val steps = 16
+        val steps = 12
         for (i in 1..steps) {
-            delay(130L)
+            delay(90L)
             val fraction = i.toFloat() / steps.toFloat()
             val downloaded = (total * fraction).toLong()
-            val speed = (3_200_000L + (i * 210_000L) % 2_400_000L)
+            val speed = (6_400_000L + (i * 350_000L) % 3_200_000L)
             updateTask(task.id) {
                 it.copy(
                     status = DownloadStatus.DOWNLOADING,
@@ -175,12 +198,31 @@ class DownloadQueueManager(
             formatId = task.format.id,
             fileSizeBytes = total,
             localFilePath = null,
+            galleryUri = null,
             thumbnailUrl = task.metadata.thumbnailUrl,
             thumbnailResName = task.metadata.thumbnailResName,
             isDemo = true,
             categoryTag = task.metadata.suggestedCategory ?: "Uncategorized",
             downloadedAt = System.currentTimeMillis()
         )
+    }
+
+    private suspend fun runRealHttpDownloadWithRetry(
+        task: DownloadTask,
+        streamUrl: String
+    ): SavedReelEntity {
+        var lastError: Exception? = null
+        repeat(2) { attempt ->
+            try {
+                return runRealHttpDownload(task, streamUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt == 0) delay(500L)
+            }
+        }
+        throw lastError ?: IllegalStateException("Download failed after retry.")
     }
 
     private suspend fun runRealHttpDownload(
@@ -191,7 +233,13 @@ class DownloadQueueManager(
         val safeName = "reel_${task.metadata.shortcode}_${System.currentTimeMillis()}.${task.format.extension}"
         val targetFile = File(downloadsDir, safeName)
 
-        val request = Request.Builder().url(streamUrl).get().build()
+        val request = Request.Builder()
+            .url(streamUrl)
+            .header("Accept", "*/*")
+            .header("User-Agent", "Mozilla/5.0 (Android) AllInOneDownload/1.0")
+            .get()
+            .build()
+
         httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("Server returned HTTP ${response.code} while downloading media.")
@@ -205,8 +253,8 @@ class DownloadQueueManager(
             var lastTick = System.currentTimeMillis()
 
             body.byteStream().use { input ->
-                FileOutputStream(targetFile).use { output ->
-                    val buffer = ByteArray(16 * 1024)
+                BufferedOutputStream(FileOutputStream(targetFile), 64 * 1024).use { output ->
+                    val buffer = ByteArray(64 * 1024)
                     while (true) {
                         val read = input.read(buffer)
                         if (read == -1) break
@@ -216,9 +264,9 @@ class DownloadQueueManager(
 
                         val now = System.currentTimeMillis()
                         val elapsed = now - lastTick
-                        if (elapsed >= 180L) {
+                        if (elapsed >= 150L) {
                             val speed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
-                            val progress = (downloaded.toFloat() / contentLength.toFloat()).coerceIn(0f, 0.99f)
+                            val progress = (downloaded.toFloat() / contentLength.toFloat()).coerceIn(0f, 0.98f)
                             updateTask(task.id) {
                                 it.copy(
                                     progress = progress,
@@ -235,6 +283,25 @@ class DownloadQueueManager(
                 }
             }
 
+            // Export directly to device Gallery (MediaStore) automatically when enabled
+            var exportedGalleryUri: String? = null
+            if (autoSaveToGalleryProvider()) {
+                GallerySaver.saveToGallery(
+                    context = context,
+                    sourceFile = targetFile,
+                    displayTitle = task.metadata.title,
+                    format = task.format
+                ).onSuccess { uri ->
+                    exportedGalleryUri = uri
+                }.onFailure { err ->
+                    onGallerySaved(
+                        task.metadata.title,
+                        false,
+                        err.localizedMessage ?: "Saved in app library (Gallery export skipped)"
+                    )
+                }
+            }
+
             SavedReelEntity(
                 canonicalUrl = task.metadata.canonicalUrl,
                 originalUrl = task.metadata.originalUrl,
@@ -246,6 +313,7 @@ class DownloadQueueManager(
                 formatId = task.format.id,
                 fileSizeBytes = targetFile.length().coerceAtLeast(downloaded),
                 localFilePath = targetFile.absolutePath,
+                galleryUri = exportedGalleryUri,
                 thumbnailUrl = task.metadata.thumbnailUrl,
                 thumbnailResName = task.metadata.thumbnailResName,
                 isDemo = false,

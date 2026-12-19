@@ -34,6 +34,9 @@ class ReelRepository(
     suspend fun updateCategory(id: Long, category: String) =
         reelDao.updateCategory(id, category)
 
+    suspend fun updateGalleryUri(id: Long, galleryUri: String) =
+        reelDao.updateGalleryUri(id, galleryUri)
+
     suspend fun saveAiOutputToReel(
         reelId: Long,
         tool: AiToolType,
@@ -42,6 +45,7 @@ class ReelRepository(
         targetLanguage: String? = null
     ) {
         when (tool) {
+            AiToolType.WEB_SEARCH -> Unit
             AiToolType.SUMMARIZER -> reelDao.updateSummary(reelId, text)
             AiToolType.COPY_GENERATOR -> reelDao.updateGeneratedCopy(reelId, text)
             AiToolType.SCRIPT_EXTRACTOR -> reelDao.updateHooks(reelId, text)

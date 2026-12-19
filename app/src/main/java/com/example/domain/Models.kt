@@ -64,6 +64,12 @@ enum class AiToolType(
     val subtitle: String,
     val shortTitle: String
 ) {
+    WEB_SEARCH(
+        id = "WEB_SEARCH",
+        title = "Web Video Search",
+        subtitle = "Search the live web with Gemini & send video links to download",
+        shortTitle = "Search Web"
+    ),
     SUMMARIZER(
         id = "SUMMARIZER",
         title = "Smart Summarizer",
@@ -116,10 +122,12 @@ data class ReelMetadata(
     val videoUrl720p: String? = null,
     val audioUrlMp3: String? = null,
     val suggestedCategory: String? = null,
-    val isDemo: Boolean = false
+    val isDemo: Boolean = false,
+    val isDirectMedia: Boolean = false
 ) {
     fun estimatedSizeBytes(format: DownloadFormat): Long =
-        (baseSizeBytes1080p * format.sizeMultiplier).toLong().coerceAtLeast(180_000L)
+        if (isDirectMedia) baseSizeBytes1080p.coerceAtLeast(180_000L)
+        else (baseSizeBytes1080p * format.sizeMultiplier).toLong().coerceAtLeast(180_000L)
 
     fun mediaUrlFor(format: DownloadFormat): String? = when (format) {
         DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p
@@ -139,6 +147,7 @@ data class DownloadTask(
     val speedBytesPerSec: Long = 0L,
     val errorMessage: String? = null,
     val savedReelId: Long? = null,
+    val savedToGallery: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -147,8 +156,28 @@ data class UrlValidationResult(
     val canonicalUrl: String = "",
     val shortcode: String = "",
     val removedParams: List<String> = emptyList(),
+    val isDirectMedia: Boolean = false,
     val errorMessage: String? = null
 )
+
+data class WebSearchSource(
+    val title: String,
+    val url: String,
+    val isDirectMedia: Boolean = false,
+    val isInstagramReel: Boolean = false
+)
+
+sealed interface WebSearchState {
+    data object Idle : WebSearchState
+    data object Loading : WebSearchState
+    data class Success(
+        val query: String,
+        val summary: String,
+        val sources: List<WebSearchSource>,
+        val latencyMs: Long
+    ) : WebSearchState
+    data class Error(val message: String, val needsApiKey: Boolean = false) : WebSearchState
+}
 
 sealed interface MediaFetchState {
     data object Idle : MediaFetchState
@@ -182,6 +211,7 @@ data class AppSettings(
     val isDarkMode: Boolean = true,
     val defaultQuality: DownloadFormat = DownloadFormat.HD_1080,
     val autoPasteClipboard: Boolean = true,
+    val autoSaveToGallery: Boolean = true,
     val demoModeEnabled: Boolean = true,
     val backendBaseUrl: String = ""
 )

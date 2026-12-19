@@ -1,8 +1,10 @@
 package com.example.data.ai
 
+import com.example.data.media.InstagramUrlParser
 import com.example.domain.AI_CATEGORIES
 import com.example.domain.AiToolType
 import com.example.domain.GeminiConnectionState
+import com.example.domain.WebSearchSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,9 +23,18 @@ sealed interface GeminiCallResult {
     data class Failure(val message: String, val needsApiKey: Boolean = false) : GeminiCallResult
 }
 
+sealed interface GeminiWebSearchResult {
+    data class Success(
+        val summary: String,
+        val sources: List<WebSearchSource>,
+        val latencyMs: Long
+    ) : GeminiWebSearchResult
+    data class Failure(val message: String, val needsApiKey: Boolean = false) : GeminiWebSearchResult
+}
+
 /**
  * Cleanly separated Gemini AI Layer targeting gemini-2.5-flash via the official
- * Google Generative Language REST API with the user's own API key from Settings.
+ * Google Generative Language REST API with Google Search Grounding support.
  */
 class GeminiApiService {
     private val httpClient = OkHttpClient.Builder()
@@ -37,7 +48,7 @@ class GeminiApiService {
     suspend fun testConnection(apiKey: String): GeminiConnectionState {
         val cleaned = apiKey.trim()
         if (cleaned.isEmpty()) {
-            return GeminiConnectionState.Error("Please paste and save your Gemini API key first.")
+            return GeminiConnectionState.Error("Please set your Gemini API key in Settings or AI Studio Secrets.")
         }
         return when (val result = generateText(cleaned, "Reply with the single word: Ready", maxOutputTokens = 24)) {
             is GeminiCallResult.Success -> GeminiConnectionState.Connected(
@@ -45,6 +56,146 @@ class GeminiApiService {
                 model = MODEL_ID
             )
             is GeminiCallResult.Failure -> GeminiConnectionState.Error(result.message)
+        }
+    }
+
+    /**
+     * Uses Gemini 2.5 Flash with live Google Search Grounding to discover public videos,
+     * Reels, creators, or direct public HD MP4 links on the web.
+     */
+    suspend fun searchWebForVideos(
+        apiKey: String,
+        query: String
+    ): GeminiWebSearchResult = withContext(Dispatchers.IO) {
+        val cleanedKey = apiKey.trim()
+        if (cleanedKey.isBlank()) {
+            return@withContext GeminiWebSearchResult.Failure(
+                message = "Missing Gemini API key. Add your key in Settings (or AI Studio Secrets) to enable live Web Search.",
+                needsApiKey = true
+            )
+        }
+
+        val prompt = """
+            The user wants to find public videos or Instagram Reels matching: "$query".
+            Search the live web and give:
+            1) A concise, helpful summary of the best public video pages or direct MP4/MP3 media sources found.
+            2) Key creator handles, titles, or tips so the user can open and download public high-quality content cleanly.
+            Never fabricate URLs—rely only on verified search results.
+        """.trimIndent()
+
+        val requestJson = JSONObject().apply {
+            put(
+                "contents",
+                JSONArray().put(
+                    JSONObject().put(
+                        "parts",
+                        JSONArray().put(JSONObject().put("text", prompt))
+                    )
+                )
+            )
+            put(
+                "tools",
+                JSONArray().put(
+                    JSONObject().put("google_search", JSONObject())
+                )
+            )
+            put(
+                "generationConfig",
+                JSONObject().apply {
+                    put("temperature", 0.4)
+                    put("maxOutputTokens", 1024)
+                }
+            )
+        }.toString()
+
+        val request = Request.Builder()
+            .url(ENDPOINT)
+            .post(requestJson.toRequestBody(jsonMediaType))
+            .header("Content-Type", "application/json")
+            .header("x-goog-api-key", cleanedKey)
+            .build()
+
+        val startMs = System.currentTimeMillis()
+        try {
+            httpClient.newCall(request).execute().use { response ->
+                val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                val bodyString = response.body?.string().orEmpty()
+
+                if (!response.isSuccessful) {
+                    val failure = parseErrorResponse(response.code, bodyString)
+                    return@withContext GeminiWebSearchResult.Failure(
+                        message = failure.message,
+                        needsApiKey = failure.needsApiKey
+                    )
+                }
+
+                val root = JSONObject(bodyString)
+                val firstCandidate = root.optJSONArray("candidates")?.optJSONObject(0)
+                val summaryText = extractCandidateText(firstCandidate)
+
+                val sources = mutableListOf<WebSearchSource>()
+                val seenUrls = mutableSetOf<String>()
+                val chunks = firstCandidate
+                    ?.optJSONObject("groundingMetadata")
+                    ?.optJSONArray("groundingChunks")
+
+                if (chunks != null) {
+                    for (i in 0 until chunks.length()) {
+                        val web = chunks.optJSONObject(i)?.optJSONObject("web") ?: continue
+                        val url = web.optString("uri").trim()
+                        val title = web.optString("title").trim().ifBlank { url }
+                        if (url.isNotBlank() && seenUrls.add(url)) {
+                            val check = InstagramUrlParser.validateAndClean(url)
+                            sources.add(
+                                WebSearchSource(
+                                    title = title,
+                                    url = url,
+                                    isDirectMedia = check.isDirectMedia,
+                                    isInstagramReel = check.isValid && !check.isDirectMedia
+                                )
+                            )
+                        }
+                    }
+                }
+
+                // Also extract any explicit URLs mentioned in text if grounding chunks didn't include them
+                Regex("https?://[^\\s\\])>\"']+").findAll(summaryText).forEach { match ->
+                    val candidateUrl = match.value.trimEnd('.', ',', ';', ':')
+                    if (seenUrls.add(candidateUrl)) {
+                        val check = InstagramUrlParser.validateAndClean(candidateUrl)
+                        if (check.isValid) {
+                            sources.add(
+                                WebSearchSource(
+                                    title = candidateUrl.substringAfter("://").take(54),
+                                    url = candidateUrl,
+                                    isDirectMedia = check.isDirectMedia,
+                                    isInstagramReel = !check.isDirectMedia
+                                )
+                            )
+                        }
+                    }
+                }
+
+                if (summaryText.isBlank() && sources.isEmpty()) {
+                    return@withContext GeminiWebSearchResult.Failure(
+                        "No web results found for \"$query\". Try a different keyword."
+                    )
+                }
+
+                GeminiWebSearchResult.Success(
+                    summary = summaryText.ifBlank { "Found ${sources.size} matching public web links." },
+                    sources = sources,
+                    latencyMs = elapsed
+                )
+            }
+        } catch (_: UnknownHostException) {
+            GeminiWebSearchResult.Failure("No internet connection. Connect to the internet to search with Gemini.")
+        } catch (_: SocketTimeoutException) {
+            GeminiWebSearchResult.Failure("Web search timed out. Please retry.")
+        } catch (e: IOException) {
+            GeminiWebSearchResult.Failure(e.localizedMessage ?: "Network error while searching with Gemini.")
+        } catch (e: Exception) {
+            GeminiWebSearchResult.Failure(e.localizedMessage ?: "Failed to process Gemini web search response.")
         }
     }
 
@@ -88,28 +239,33 @@ class GeminiApiService {
         """.trimIndent()
 
         return when (tool) {
+            AiToolType.WEB_SEARCH -> """
+                Find helpful public video/Reel ideas and sources related to:
+                $contextBlock
+            """.trimIndent()
+
             AiToolType.SUMMARIZER -> """
                 You are an expert short-form video analyst. Summarize the following Instagram Reel clearly for a busy viewer.
                 Format your response cleanly with:
                 • **Core Idea** (1 short sentence)
                 • **Key Highlights** (3 to 5 crisp bullet points)
                 • **Why It Works** (1 concise takeaway)
-                
+
                 $contextBlock
             """.trimIndent()
 
             AiToolType.COPY_GENERATOR -> """
                 You are a viral Instagram Reels growth strategist. Based on this Reel, generate fresh, non-spammy publishing copy:
-                
+
                 **3 Scroll-Stopping Titles**
                 (numbered 1-3)
-                
+
                 **Engaging Caption**
                 (2 short paragraphs + clear call-to-action question)
-                
+
                 **Niche Hashtags**
                 (12 relevant hashtags separated by spaces)
-                
+
                 $contextBlock
             """.trimIndent()
 
@@ -119,25 +275,25 @@ class GeminiApiService {
                 • **Opening Hook**
                 • **Actionable Steps / Tips** (numbered)
                 • **Best Quotable Line**
-                
+
                 $contextBlock
             """.trimIndent()
 
             AiToolType.AUTO_CATEGORIZER -> """
                 Classify this Instagram Reel into EXACTLY ONE best folder from this list:
                 ${AI_CATEGORIES.joinToString(", ")}
-                
+
                 Respond in exactly two lines:
                 Category: <One category from the list above>
                 Reason: <One brief sentence explaining why>
-                
+
                 $contextBlock
             """.trimIndent()
 
             AiToolType.TRANSLATOR -> """
                 Translate the Reel title and caption into natural, fluent $targetLanguage. Preserve emojis, tone, and hashtags (keep widely recognized hashtags or localize cleanly).
                 Respond with only the polished translation — no preamble.
-                
+
                 $contextBlock
             """.trimIndent()
         }
@@ -188,50 +344,11 @@ class GeminiApiService {
                 val bodyString = response.body?.string().orEmpty()
 
                 if (!response.isSuccessful) {
-                    val apiErrorMessage = runCatching {
-                        JSONObject(bodyString).optJSONObject("error")?.optString("message").orEmpty()
-                    }.getOrDefault("")
-                    return@withContext when (response.code) {
-                        400 -> GeminiCallResult.Failure(
-                            message = if (apiErrorMessage.contains("API key", ignoreCase = true)) {
-                                "Your Gemini API key appears invalid. Double-check the key in Settings."
-                            } else {
-                                apiErrorMessage.ifBlank { "Bad request sent to Gemini API (HTTP 400)." }
-                            },
-                            needsApiKey = apiErrorMessage.contains("API key", ignoreCase = true)
-                        )
-                        401, 403 -> GeminiCallResult.Failure(
-                            message = "API key rejected (HTTP ${response.code}). Verify permissions in Google AI Studio.",
-                            needsApiKey = true
-                        )
-                        429 -> GeminiCallResult.Failure(
-                            message = "Free-tier rate limit reached (HTTP 429). Wait a few seconds and retry."
-                        )
-                        503, 504 -> GeminiCallResult.Failure(
-                            message = "Gemini is temporarily busy (HTTP ${response.code}). Please try again shortly."
-                        )
-                        else -> GeminiCallResult.Failure(
-                            message = apiErrorMessage.ifBlank { "Gemini request failed (HTTP ${response.code})." }
-                        )
-                    }
+                    return@withContext parseErrorResponse(response.code, bodyString)
                 }
 
-                val root = JSONObject(bodyString)
-                val candidates = root.optJSONArray("candidates")
-                val firstText = candidates
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.let { parts ->
-                        buildString {
-                            for (i in 0 until parts.length()) {
-                                val t = parts.optJSONObject(i)?.optString("text").orEmpty()
-                                if (t.isNotEmpty()) append(t)
-                            }
-                        }
-                    }
-                    ?.trim()
-                    .orEmpty()
+                val firstCandidate = JSONObject(bodyString).optJSONArray("candidates")?.optJSONObject(0)
+                val firstText = extractCandidateText(firstCandidate)
 
                 if (firstText.isBlank()) {
                     return@withContext GeminiCallResult.Failure(
@@ -249,6 +366,50 @@ class GeminiApiService {
             GeminiCallResult.Failure(e.localizedMessage ?: "Network error while contacting Gemini API.")
         } catch (e: Exception) {
             GeminiCallResult.Failure(e.localizedMessage ?: "Failed to process Gemini response.")
+        }
+    }
+
+    private fun extractCandidateText(candidate: JSONObject?): String =
+        candidate
+            ?.optJSONObject("content")
+            ?.optJSONArray("parts")
+            ?.let { parts ->
+                buildString {
+                    for (i in 0 until parts.length()) {
+                        val t = parts.optJSONObject(i)?.optString("text").orEmpty()
+                        if (t.isNotEmpty()) append(t)
+                    }
+                }
+            }
+            ?.trim()
+            .orEmpty()
+
+    private fun parseErrorResponse(code: Int, bodyString: String): GeminiCallResult.Failure {
+        val apiErrorMessage = runCatching {
+            JSONObject(bodyString).optJSONObject("error")?.optString("message").orEmpty()
+        }.getOrDefault("")
+        return when (code) {
+            400 -> GeminiCallResult.Failure(
+                message = if (apiErrorMessage.contains("API key", ignoreCase = true)) {
+                    "Your Gemini API key appears invalid. Double-check the key in Settings."
+                } else {
+                    apiErrorMessage.ifBlank { "Bad request sent to Gemini API (HTTP 400)." }
+                },
+                needsApiKey = apiErrorMessage.contains("API key", ignoreCase = true)
+            )
+            401, 403 -> GeminiCallResult.Failure(
+                message = "API key rejected (HTTP $code). Verify permissions in Google AI Studio.",
+                needsApiKey = true
+            )
+            429 -> GeminiCallResult.Failure(
+                message = "Free-tier rate limit reached (HTTP 429). Wait a few seconds and retry."
+            )
+            503, 504 -> GeminiCallResult.Failure(
+                message = "Gemini is temporarily busy (HTTP $code). Please try again shortly."
+            )
+            else -> GeminiCallResult.Failure(
+                message = apiErrorMessage.ifBlank { "Gemini request failed (HTTP $code)." }
+            )
         }
     }
 

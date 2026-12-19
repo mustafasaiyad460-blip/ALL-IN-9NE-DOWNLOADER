@@ -113,6 +113,7 @@ fun HomeScreen(
     onRemoveTask: (String) -> Unit,
     onClearFinishedTasks: () -> Unit,
     onOpenDownloads: () -> Unit,
+    onOpenAiWebSearch: () -> Unit,
     onConfirmDuplicate: () -> Unit,
     onViewExistingDuplicate: () -> Unit,
     onDismissDuplicate: () -> Unit,
@@ -223,13 +224,13 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Paste Instagram Reel Link",
+                        text = "Paste Reel or Direct HD Video Link",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Public Reels only • Tracking parameters are stripped automatically",
+                        text = "Supports Instagram Reels & direct .mp4/.mp3 URLs • Auto-saves to Gallery",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -240,7 +241,7 @@ fun HomeScreen(
                         onValueChange = onUrlChanged,
                         placeholder = {
                             Text(
-                                text = "https://instagram.com/reel/…",
+                                text = "Instagram Reel or https://…/video.mp4",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                             )
@@ -310,10 +311,11 @@ fun HomeScreen(
                                     )
                                     Spacer(Modifier.width(7.dp))
                                     Text(
-                                        text = if (result.removedParams.isNotEmpty()) {
-                                            "Valid Reel • Stripped: ${result.removedParams.joinToString(", ")}"
-                                        } else {
-                                            "Valid Reel link • ID ${result.shortcode}"
+                                        text = when {
+                                            result.isDirectMedia -> "Direct HD media ready • Saves to Gallery"
+                                            result.removedParams.isNotEmpty() ->
+                                                "Valid Reel • Stripped: ${result.removedParams.joinToString(", ")}"
+                                            else -> "Valid Reel link • ID ${result.shortcode}"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = extended.success,
@@ -377,6 +379,26 @@ fun HomeScreen(
                             onClick = onFetchPreview,
                             modifier = Modifier.weight(1f),
                             testTag = "fetch_preview_button"
+                        )
+                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(
+                        onClick = onOpenAiWebSearch,
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .testTag("home_gemini_web_search_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = extended.aiAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Find videos on the web with Gemini AI",
+                            color = extended.aiAccent
                         )
                     }
                 }
@@ -816,7 +838,11 @@ private fun DownloadQueueItemCard(
                                 "${task.format.shortLabel} • ${Formatters.formatSpeed(task.speedBytesPerSec)} • ${Formatters.formatBytes(task.bytesDownloaded)} / ${Formatters.formatBytes(task.totalBytes)}"
                             DownloadStatus.FAILED -> task.errorMessage ?: "Download failed"
                             DownloadStatus.COMPLETED ->
-                                "${task.format.shortLabel} • ${Formatters.formatBytes(task.totalBytes)} • Tap to open"
+                                if (task.savedToGallery) {
+                                    "${task.format.shortLabel} • Saved to Gallery!"
+                                } else {
+                                    "${task.format.shortLabel} • ${Formatters.formatBytes(task.totalBytes)} • Tap to open"
+                                }
                             else -> "${task.format.shortLabel} • ${Formatters.formatBytes(task.totalBytes)}"
                         },
                         style = MaterialTheme.typography.labelSmall,

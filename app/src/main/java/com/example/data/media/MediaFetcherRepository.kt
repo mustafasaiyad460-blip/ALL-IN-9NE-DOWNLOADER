@@ -5,6 +5,7 @@ import com.example.domain.ReelMetadata
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -12,16 +13,22 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
  * Cleanly separated Media Fetching Layer.
- * Talks to a configurable `/api/fetch-reel` yt-dlp backend endpoint,
- * or returns rich Demo Mode metadata when enabled for instant testing.
+ * - Handles direct public HD video/audio URLs (.mp4, .webm, .mp3, etc.) directly with zero backend.
+ * - Talks to a configurable `/api/fetch-reel` yt-dlp backend endpoint for Instagram Reel links.
+ * - Returns rich Demo Mode metadata when enabled for instant testing.
  */
 class MediaFetcherRepository {
     private val httpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
         .writeTimeout(12, TimeUnit.SECONDS)
@@ -92,30 +99,33 @@ class MediaFetcherRepository {
         val validation = InstagramUrlParser.validateAndClean(rawUrl)
         if (!validation.isValid) {
             return@withContext MediaFetchState.Error(
-                title = "Invalid Reel Link",
-                message = validation.errorMessage ?: "Please paste a valid public Instagram Reel link.",
+                title = "Invalid Link",
+                message = validation.errorMessage ?: "Please paste a valid public Reel or direct .mp4 / .mp3 link.",
                 canUseDemo = !demoModeEnabled
             )
         }
 
-        // Match demo catalog first if Demo Mode is active
+        // Direct public HD media link (.mp4 / .mp3 / etc.) — always downloads REAL file directly to Gallery!
+        if (validation.isDirectMedia) {
+            return@withContext fetchDirectMediaPreview(validation.canonicalUrl, validation.shortcode)
+        }
+
         val matchingDemo = demoReels.firstOrNull {
             it.shortcode.equals(validation.shortcode, ignoreCase = true)
         }
 
         if (demoModeEnabled) {
-            delay(650)
+            delay(450)
             val resolved = matchingDemo?.copy(originalUrl = rawUrl.trim())
                 ?: buildSynthesizedDemoReel(validation.canonicalUrl, rawUrl.trim(), validation.shortcode)
             return@withContext MediaFetchState.Success(resolved)
         }
 
-        // Live backend endpoint mode
         val endpoint = resolveFetchEndpoint(backendBaseUrl)
         if (endpoint.isNullOrBlank()) {
             return@withContext MediaFetchState.Error(
                 title = "Backend Not Configured",
-                message = "Add your /api/fetch-reel backend URL in Settings, or switch on Demo Mode to test right away.",
+                message = "For Instagram Reel links, configure your /api/fetch-reel URL in Settings, paste a direct .mp4/.mp3 URL, or enable Demo Mode.",
                 canUseDemo = true
             )
         }
@@ -186,7 +196,7 @@ class MediaFetcherRepository {
                     creatorHandle = json.optString("creatorHandle").ifBlank { "@creator" }.let {
                         if (it.startsWith("@")) it else "@$it"
                     },
-                    caption = json.optString("caption").ifBlank { "Saved from $itFallbackCaption" },
+                    caption = json.optString("caption").ifBlank { "Saved from Instagram Reels" },
                     durationSeconds = json.optInt("durationSeconds", 30).coerceAtLeast(1),
                     baseSizeBytes1080p = json.optLong("fileSizeBytes", 14_500_000L).coerceAtLeast(250_000L),
                     thumbnailUrl = json.optString("thumbnailUrl").ifBlank { null },
@@ -225,6 +235,52 @@ class MediaFetcherRepository {
         }
     }
 
+    private fun fetchDirectMediaPreview(url: String, shortcode: String): MediaFetchState {
+        val uri = runCatching { URI(url) }.getOrNull()
+        val host = uri?.host?.removePrefix("www.") ?: "direct-link"
+        val rawFileName = uri?.rawPath?.substringAfterLast('/')?.substringBefore('?').orEmpty()
+        val ext = rawFileName.substringAfterLast('.', "mp4").lowercase()
+        val isAudio = ext in setOf("mp3", "m4a", "wav")
+        val readableTitle = rawFileName
+            .substringBeforeLast('.')
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .trim()
+            .replaceFirstChar { it.uppercase() }
+            .ifBlank { "HD Media $shortcode" }
+
+        var contentLength = 12_000_000L
+        runCatching {
+            val headRequest = Request.Builder().url(url).head().build()
+            httpClient.newCall(headRequest).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }?.let {
+                        contentLength = it
+                    }
+                }
+            }
+        }
+
+        val metadata = ReelMetadata(
+            canonicalUrl = url,
+            originalUrl = url,
+            shortcode = shortcode,
+            title = readableTitle,
+            creatorHandle = "@$host",
+            caption = "Direct high-quality ${ext.uppercase()} link ready to save directly into your device Gallery.",
+            durationSeconds = 30,
+            baseSizeBytes1080p = contentLength,
+            thumbnailResName = if (isAudio) "img_reel_music" else "img_reel_travel",
+            videoUrl1080p = if (isAudio) null else url,
+            videoUrl720p = if (isAudio) null else url,
+            audioUrlMp3 = if (isAudio) url else null,
+            suggestedCategory = if (isAudio) "Music" else "Tech",
+            isDemo = false,
+            isDirectMedia = true
+        )
+        return MediaFetchState.Success(metadata)
+    }
+
     private fun resolveFetchEndpoint(baseUrl: String): String? {
         val cleaned = baseUrl.trim().trimEnd('/')
         if (cleaned.isEmpty()) return null
@@ -245,9 +301,5 @@ class MediaFetcherRepository {
             title = "${template.title} (#${shortcode.take(5)})",
             isDemo = true
         )
-    }
-
-    private companion object {
-        const val itFallbackCaption = "Instagram Reels"
     }
 }

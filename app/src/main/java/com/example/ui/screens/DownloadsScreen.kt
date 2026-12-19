@@ -88,6 +88,7 @@ fun DownloadsScreen(
     onRenameReel: (Long, String) -> Unit,
     onDeleteReel: (SavedReelEntity) -> Unit,
     onAnalyzeWithAi: (SavedReelEntity) -> Unit,
+    onSaveToGallery: (SavedReelEntity) -> Unit,
     onCopyCaption: (String) -> Unit,
     onGoHome: () -> Unit,
     modifier: Modifier = Modifier
@@ -287,6 +288,7 @@ fun DownloadsScreen(
                             renameText = reel.title
                         },
                         onAnalyzeWithAi = { onAnalyzeWithAi(reel) },
+                        onSaveToGallery = { onSaveToGallery(reel) },
                         onDelete = { onDeleteReel(reel) }
                     )
                 }
@@ -309,6 +311,7 @@ fun DownloadsScreen(
                             renameText = reel.title
                         },
                         onAnalyzeWithAi = { onAnalyzeWithAi(reel) },
+                        onSaveToGallery = { onSaveToGallery(reel) },
                         onDelete = { onDeleteReel(reel) }
                     )
                 }
@@ -362,6 +365,7 @@ private fun ReelGridCard(
     onCopyCaption: () -> Unit,
     onRename: () -> Unit,
     onAnalyzeWithAi: () -> Unit,
+    onSaveToGallery: () -> Unit,
     onDelete: () -> Unit
 ) {
     val extended = AppTheme.extended
@@ -445,9 +449,16 @@ private fun ReelGridCard(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = Formatters.formatBytes(reel.fileSizeBytes),
+                        text = if (!reel.galleryUri.isNullOrBlank()) {
+                            "Gallery • ${Formatters.formatBytes(reel.fileSizeBytes)}"
+                        } else {
+                            Formatters.formatBytes(reel.fileSizeBytes)
+                        },
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = if (!reel.galleryUri.isNullOrBlank()) extended.success else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                     Box {
                         IconButton(
@@ -463,9 +474,11 @@ private fun ReelGridCard(
                         }
                         ReelActionsMenu(
                             expanded = menuExpanded,
+                            showSaveToGallery = reel.galleryUri.isNullOrBlank() && !reel.localFilePath.isNullOrBlank(),
                             onDismiss = { menuExpanded = false },
                             onPlay = onPlay,
                             onAnalyzeWithAi = onAnalyzeWithAi,
+                            onSaveToGallery = onSaveToGallery,
                             onShare = onShare,
                             onCopyCaption = onCopyCaption,
                             onRename = onRename,
@@ -487,6 +500,7 @@ private fun ReelListCard(
     onCopyCaption: () -> Unit,
     onRename: () -> Unit,
     onAnalyzeWithAi: () -> Unit,
+    onSaveToGallery: () -> Unit,
     onDelete: () -> Unit
 ) {
     val extended = AppTheme.extended
@@ -569,9 +583,11 @@ private fun ReelListCard(
                     }
                     ReelActionsMenu(
                         expanded = menuExpanded,
+                        showSaveToGallery = reel.galleryUri.isNullOrBlank() && !reel.localFilePath.isNullOrBlank(),
                         onDismiss = { menuExpanded = false },
                         onPlay = onPlay,
                         onAnalyzeWithAi = onAnalyzeWithAi,
+                        onSaveToGallery = onSaveToGallery,
                         onShare = onShare,
                         onCopyCaption = onCopyCaption,
                         onRename = onRename,
@@ -586,9 +602,11 @@ private fun ReelListCard(
 @Composable
 private fun ReelActionsMenu(
     expanded: Boolean,
+    showSaveToGallery: Boolean,
     onDismiss: () -> Unit,
     onPlay: () -> Unit,
     onAnalyzeWithAi: () -> Unit,
+    onSaveToGallery: () -> Unit,
     onShare: () -> Unit,
     onCopyCaption: () -> Unit,
     onRename: () -> Unit,
@@ -600,6 +618,13 @@ private fun ReelActionsMenu(
             leadingIcon = { Icon(Icons.Rounded.PlayArrow, null) },
             onClick = { onDismiss(); onPlay() }
         )
+        if (showSaveToGallery) {
+            DropdownMenuItem(
+                text = { Text("Save to Gallery") },
+                leadingIcon = { Icon(Icons.Rounded.VideoLibrary, null, tint = AppTheme.extended.success) },
+                onClick = { onDismiss(); onSaveToGallery() }
+            )
+        }
         DropdownMenuItem(
             text = { Text("Analyze with AI") },
             leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, tint = AppTheme.extended.aiAccent) },

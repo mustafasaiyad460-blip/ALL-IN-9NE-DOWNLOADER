@@ -60,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.example.data.local.ApiKeySource
 import com.example.domain.AppSettings
 import com.example.domain.DownloadFormat
 import com.example.domain.GeminiConnectionState
@@ -75,6 +76,7 @@ import com.example.util.Formatters
 fun SettingsScreen(
     settings: AppSettings,
     hasGeminiKey: Boolean,
+    keySource: ApiKeySource,
     maskedGeminiKey: String,
     connectionState: GeminiConnectionState,
     storageSummary: StorageSummary,
@@ -84,6 +86,7 @@ fun SettingsScreen(
     onSetDarkMode: (Boolean) -> Unit,
     onSetDefaultQuality: (DownloadFormat) -> Unit,
     onSetAutoPaste: (Boolean) -> Unit,
+    onSetAutoSaveToGallery: (Boolean) -> Unit,
     onSetDemoMode: (Boolean) -> Unit,
     onSaveBackendUrl: (String) -> Unit,
     onClearCache: () -> Unit,
@@ -168,15 +171,21 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = "Saved: $maskedGeminiKey",
+                                text = when (keySource) {
+                                    ApiKeySource.APP_SECRET -> "Built-in Secret: $maskedGeminiKey"
+                                    ApiKeySource.CUSTOM_SAVED -> "Saved Key: $maskedGeminiKey"
+                                    ApiKeySource.MISSING -> ""
+                                },
                                 style = MaterialTheme.typography.labelMedium,
                                 color = extended.success
                             )
-                            TextButton(
-                                onClick = onClearApiKey,
-                                modifier = Modifier.testTag("clear_api_key_button")
-                            ) {
-                                Text("Remove", color = MaterialTheme.colorScheme.error)
+                            if (keySource == ApiKeySource.CUSTOM_SAVED) {
+                                TextButton(
+                                    onClick = onClearApiKey,
+                                    modifier = Modifier.testTag("clear_api_key_button")
+                                ) {
+                                    Text("Remove", color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }
@@ -434,8 +443,17 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(14.dp))
                     SettingsSwitchRow(
+                        title = "Auto-Save to Gallery",
+                        subtitle = "Save downloaded HD videos directly into Movies/AllInOneDownload",
+                        checked = settings.autoSaveToGallery,
+                        onCheckedChange = onSetAutoSaveToGallery,
+                        testTag = "auto_save_gallery_switch"
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                    SettingsSwitchRow(
                         title = "Auto-Paste from Clipboard",
-                        subtitle = "Automatically detect copied Instagram Reel links on launch",
+                        subtitle = "Automatically detect copied Instagram Reel or .mp4 links on launch",
                         checked = settings.autoPasteClipboard,
                         onCheckedChange = onSetAutoPaste,
                         testTag = "auto_paste_switch"

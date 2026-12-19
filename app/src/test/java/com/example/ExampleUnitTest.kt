@@ -59,4 +59,11 @@ class ExampleUnitTest {
         assertTrue(meta.estimatedSizeBytes(DownloadFormat.HD_1080) > meta.estimatedSizeBytes(DownloadFormat.SD_720))
         assertTrue(meta.estimatedSizeBytes(DownloadFormat.SD_720) > meta.estimatedSizeBytes(DownloadFormat.AUDIO_MP3))
     }
+
+    @Test
+    fun acceptsDirectMp4MediaUrl() {
+        val result = InstagramUrlParser.validateAndClean("https://example.org/videos/ocean_4k.mp4")
+        assertTrue(result.isValid)
+        assertTrue(result.isDirectMedia)
+    }
 }

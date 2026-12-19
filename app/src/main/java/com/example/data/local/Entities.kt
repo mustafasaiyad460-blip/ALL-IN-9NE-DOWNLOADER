@@ -16,6 +16,7 @@ data class SavedReelEntity(
     val formatId: String,
     val fileSizeBytes: Long,
     val localFilePath: String? = null,
+    val galleryUri: String? = null,
     val thumbnailUrl: String? = null,
     val thumbnailResName: String = "img_reel_tech",
     val isDemo: Boolean = false,
