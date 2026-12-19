@@ -1,0 +1,44 @@
+<resources>
+    <string name="app_name">All in One Download</string>
+    <string name="nav_home">Home</string>
+    <string name="nav_downloads">Downloads</string>
+    <string name="nav_ai_tools">AI Tools</string>
+    <string name="nav_settings">Settings</string>
+
+    <!-- Home -->
+    <string name="home_headline">Reel Saver Studio</string>
+    <string name="home_subtitle">Paste any public Instagram Reel link to preview, queue, and analyze.</string>
+    <string name="url_input_hint">https://instagram.com/reel/…</string>
+    <string name="action_paste">Paste</string>
+    <string name="action_clear">Clear</string>
+    <string name="action_fetch_preview">Fetch Preview</string>
+    <string name="action_download">Download Now</string>
+    <string name="action_add_queue">Add to Queue</string>
+    <string name="mode_demo_badge">Demo Mode</string>
+    <string name="mode_live_badge">Live Backend</string>
+    <string name="duplicate_title">Already in Library</string>
+    <string name="duplicate_message">This Reel link is already saved in your Downloads library. Do you want to download another copy?</string>
+    <string name="duplicate_confirm">Download Again</string>
+    <string name="duplicate_cancel">View Existing</string>
+
+    <!-- Downloads -->
+    <string name="downloads_title">Saved Library</string>
+    <string name="search_reels_hint">Search caption, creator, or tag…</string>
+    <string name="downloads_empty_title">No saved Reels yet</string>
+    <string name="downloads_empty_subtitle">Paste a public Instagram Reel link on the Home tab or try a sample Reel to build your library.</string>
+
+    <!-- AI Tools -->
+    <string name="ai_title">Gemini AI Studio</string>
+    <string name="ai_subtitle">Summarize, script, categorize, translate, and write viral copy with gemini-2.5-flash.</string>
+    <string name="ai_key_missing_banner">Add your free Gemini API key in Settings to unlock live AI analysis.</string>
+    <string name="ai_open_settings">Open Settings</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_subtitle">Manage your Gemini API key, backend endpoint, theme, and storage.</string>
+    <string name="api_key_placeholder">Paste AIza… Gemini API key</string>
+    <string name="action_save_key">Save Key</string>
+    <string name="action_test_connection">Test Connection</string>
+    <string name="action_clear_cache">Clear Cache</string>
+    <string name="action_clear_history">Clear History</string>
+</resources>

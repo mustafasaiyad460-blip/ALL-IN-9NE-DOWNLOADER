@@ -1,0 +1,219 @@
+package com.example.domain
+
+enum class AppTab(val label: String) {
+    HOME("Home"),
+    DOWNLOADS("Downloads"),
+    AI_TOOLS("AI Tools"),
+    SETTINGS("Settings")
+}
+
+enum class DownloadFormat(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val extension: String,
+    val mimeType: String,
+    val isAudio: Boolean,
+    val sizeMultiplier: Float
+) {
+    HD_1080(
+        id = "HD_1080",
+        label = "HD Video (1080p MP4)",
+        shortLabel = "1080p MP4",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 1.0f
+    ),
+    SD_720(
+        id = "SD_720",
+        label = "Standard Video (720p MP4)",
+        shortLabel = "720p MP4",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 0.56f
+    ),
+    AUDIO_MP3(
+        id = "AUDIO_MP3",
+        label = "Audio Only (MP3)",
+        shortLabel = "MP3 Audio",
+        extension = "mp3",
+        mimeType = "audio/mpeg",
+        isAudio = true,
+        sizeMultiplier = 0.14f
+    );
+
+    companion object {
+        fun fromId(id: String): DownloadFormat =
+            entries.firstOrNull { it.id == id } ?: HD_1080
+    }
+}
+
+enum class DownloadStatus {
+    QUEUED,
+    DOWNLOADING,
+    COMPLETED,
+    FAILED,
+    CANCELLED
+}
+
+enum class AiToolType(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val shortTitle: String
+) {
+    SUMMARIZER(
+        id = "SUMMARIZER",
+        title = "Smart Summarizer",
+        subtitle = "Condense the Reel into crisp bullet points & key takeaway",
+        shortTitle = "Summarize"
+    ),
+    COPY_GENERATOR(
+        id = "COPY_GENERATOR",
+        title = "Titles & Hashtags",
+        subtitle = "Generate viral titles, engaging captions & niche hashtags",
+        shortTitle = "Viral Copy"
+    ),
+    SCRIPT_EXTRACTOR(
+        id = "SCRIPT_EXTRACTOR",
+        title = "Script & Quotes",
+        subtitle = "Extract spoken hooks, quotable lines & step-by-step tips",
+        shortTitle = "Script"
+    ),
+    AUTO_CATEGORIZER(
+        id = "AUTO_CATEGORIZER",
+        title = "Auto-Categorizer",
+        subtitle = "Tag Reels into folders: Tech, Recipes, Travel, Music & more",
+        shortTitle = "Categorize"
+    ),
+    TRANSLATOR(
+        id = "TRANSLATOR",
+        title = "Caption Translator",
+        subtitle = "One-tap translation into English, Hindi, Spanish & more",
+        shortTitle = "Translate"
+    );
+
+    companion object {
+        fun fromId(id: String): AiToolType =
+            entries.firstOrNull { it.id == id } ?: SUMMARIZER
+    }
+}
+
+data class ReelMetadata(
+    val canonicalUrl: String,
+    val originalUrl: String,
+    val shortcode: String,
+    val title: String,
+    val creatorHandle: String,
+    val caption: String,
+    val durationSeconds: Int,
+    val baseSizeBytes1080p: Long,
+    val thumbnailUrl: String? = null,
+    val thumbnailResName: String = "img_reel_tech",
+    val videoUrl1080p: String? = null,
+    val videoUrl720p: String? = null,
+    val audioUrlMp3: String? = null,
+    val suggestedCategory: String? = null,
+    val isDemo: Boolean = false
+) {
+    fun estimatedSizeBytes(format: DownloadFormat): Long =
+        (baseSizeBytes1080p * format.sizeMultiplier).toLong().coerceAtLeast(180_000L)
+
+    fun mediaUrlFor(format: DownloadFormat): String? = when (format) {
+        DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p
+        DownloadFormat.SD_720 -> videoUrl720p ?: videoUrl1080p
+        DownloadFormat.AUDIO_MP3 -> audioUrlMp3 ?: videoUrl720p ?: videoUrl1080p
+    }
+}
+
+data class DownloadTask(
+    val id: String,
+    val metadata: ReelMetadata,
+    val format: DownloadFormat,
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val progress: Float = 0f,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = metadata.estimatedSizeBytes(format),
+    val speedBytesPerSec: Long = 0L,
+    val errorMessage: String? = null,
+    val savedReelId: Long? = null,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class UrlValidationResult(
+    val isValid: Boolean,
+    val canonicalUrl: String = "",
+    val shortcode: String = "",
+    val removedParams: List<String> = emptyList(),
+    val errorMessage: String? = null
+)
+
+sealed interface MediaFetchState {
+    data object Idle : MediaFetchState
+    data object Loading : MediaFetchState
+    data class Success(val metadata: ReelMetadata) : MediaFetchState
+    data class Error(val title: String, val message: String, val canUseDemo: Boolean = false) : MediaFetchState
+}
+
+sealed interface GeminiConnectionState {
+    data object Idle : GeminiConnectionState
+    data object Testing : GeminiConnectionState
+    data class Connected(val latencyMs: Long, val model: String = "gemini-2.5-flash") : GeminiConnectionState
+    data class Error(val message: String) : GeminiConnectionState
+}
+
+sealed interface AiResultState {
+    data object Idle : AiResultState
+    data class Loading(val tool: AiToolType) : AiResultState
+    data class Success(
+        val tool: AiToolType,
+        val output: String,
+        val detectedCategory: String? = null,
+        val targetLanguage: String? = null,
+        val reelId: Long? = null,
+        val latencyMs: Long = 0L
+    ) : AiResultState
+    data class Error(val tool: AiToolType, val message: String, val needsApiKey: Boolean = false) : AiResultState
+}
+
+data class AppSettings(
+    val isDarkMode: Boolean = true,
+    val defaultQuality: DownloadFormat = DownloadFormat.HD_1080,
+    val autoPasteClipboard: Boolean = true,
+    val demoModeEnabled: Boolean = true,
+    val backendBaseUrl: String = ""
+)
+
+data class StorageSummary(
+    val mediaBytes: Long = 0L,
+    val cacheBytes: Long = 0L,
+    val reelCount: Int = 0,
+    val aiNoteCount: Int = 0
+)
+
+val AI_CATEGORIES = listOf(
+    "Tech",
+    "Recipes",
+    "Travel",
+    "Music",
+    "Comedy",
+    "Gaming",
+    "Motivation",
+    "Fitness"
+)
+
+val SUPPORTED_LANGUAGES = listOf(
+    "English",
+    "Hindi",
+    "Spanish",
+    "French",
+    "Arabic",
+    "Japanese",
+    "Portuguese",
+    "German",
+    "Korean",
+    "Gujarati",
+    "Urdu"
+)
