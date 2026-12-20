@@ -64,6 +64,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -89,12 +90,19 @@ fun ReelPlayerDialog(
     onShare: () -> Unit,
     onAnalyzeWithAi: () -> Unit
 ) {
+    val context = LocalContext.current
     val format = DownloadFormat.fromId(reel.formatId)
     val localFile = remember(reel.localFilePath) {
         reel.localFilePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
     }
-    val hasRealVideo = localFile != null && !format.isAudio
-    val hasRealAudio = localFile != null && format.isAudio
+    val galleryUriObj = remember(reel.galleryUri) {
+        reel.galleryUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+    }
+    val playbackUri: Uri? = remember(localFile, galleryUriObj) {
+        localFile?.let { Uri.fromFile(it) } ?: galleryUriObj
+    }
+    val hasRealVideo = playbackUri != null && !format.isAudio
+    val hasRealAudio = playbackUri != null && format.isAudio
 
     var isPlaying by remember { mutableStateOf(true) }
     var isMuted by remember { mutableStateOf(false) }
@@ -105,12 +113,16 @@ fun ReelPlayerDialog(
     var videoViewRef by remember { mutableStateOf<VideoView?>(null) }
     var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
 
-    // Real audio player when an MP3 exists locally
-    DisposableEffect(hasRealAudio, localFile) {
-        if (hasRealAudio && localFile != null) {
+    // Real audio player when an MP3 exists locally or in Gallery
+    DisposableEffect(hasRealAudio, playbackUri, localFile) {
+        if (hasRealAudio && playbackUri != null) {
             val mp = runCatching {
                 MediaPlayer().apply {
-                    setDataSource(localFile.absolutePath)
+                    if (localFile != null) {
+                        setDataSource(localFile.absolutePath)
+                    } else {
+                        setDataSource(context, playbackUri)
+                    }
                     prepare()
                     isLooping = true
                     start()
@@ -249,11 +261,11 @@ fun ReelPlayerDialog(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (hasRealVideo && localFile != null) {
+                        if (hasRealVideo && playbackUri != null) {
                             AndroidView(
                                 factory = { ctx ->
                                     VideoView(ctx).apply {
-                                        setVideoURI(Uri.fromFile(localFile))
+                                        setVideoURI(playbackUri)
                                         setOnPreparedListener { mp ->
                                             mp.isLooping = true
                                             val vol = if (isMuted) 0f else 1f

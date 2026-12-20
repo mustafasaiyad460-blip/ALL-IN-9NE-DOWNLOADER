@@ -343,8 +343,8 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(8.dp))
                     SettingsSwitchRow(
-                        title = "Demo Mode",
-                        subtitle = "Test preview, queue, library & AI with sample Reels before connecting a server",
+                        title = "Show Demo Samples (Optional)",
+                        subtitle = "OFF by default. Real Instagram Reels always fetch live; turn ON only to show sample UI cards",
                         checked = settings.demoModeEnabled,
                         onCheckedChange = onSetDemoMode,
                         testTag = "demo_mode_switch"

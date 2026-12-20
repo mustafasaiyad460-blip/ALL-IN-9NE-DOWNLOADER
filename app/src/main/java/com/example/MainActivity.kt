@@ -56,6 +56,7 @@ import com.example.domain.DownloadStatus
 import com.example.ui.MainViewModel
 import com.example.ui.components.ReelPlayerDialog
 import com.example.ui.screens.AiToolsScreen
+import com.example.ui.screens.ApiKeyGateScreen
 import com.example.ui.screens.DownloadsScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.SettingsScreen
@@ -135,9 +136,27 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     val aiResultState by viewModel.aiResultState.collectAsStateWithLifecycle()
 
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
+    val isVerifyingGateKey by viewModel.isVerifyingGateKey.collectAsStateWithLifecycle()
+    val gateError by viewModel.gateError.collectAsStateWithLifecycle()
 
     val activeQueueCount = downloadTasks.count {
         it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED
+    }
+
+    // Strict gate: do not allow entering the app until a valid Gemini API key is active
+    if (!hasGeminiKey) {
+        Scaffold(
+            contentWindowInsets = WindowInsets.safeDrawing,
+            containerColor = MaterialTheme.colorScheme.background
+        ) { gatePadding ->
+            ApiKeyGateScreen(
+                isVerifying = isVerifyingGateKey,
+                errorMessage = gateError,
+                onVerifyAndUnlock = viewModel::verifyAndUnlockWithApiKey,
+                modifier = Modifier.padding(gatePadding)
+            )
+        }
+        return
     }
 
     LaunchedEffect(Unit) {
@@ -260,7 +279,8 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onSelectSampleReel = viewModel::selectSampleReel,
                                 onSelectFormat = viewModel::selectFormat,
                                 onDownloadClick = { viewModel.requestDownload(it) },
-                                onEnableDemoAndRetry = viewModel::enableDemoModeAndRetry,
+                                onRetryFetch = { viewModel.fetchPreview() },
+                                onOpenBackendSettings = viewModel::openBackendSettings,
                                 onCancelTask = viewModel::cancelTask,
                                 onRetryTask = viewModel::retryTask,
                                 onRemoveTask = viewModel::removeTask,

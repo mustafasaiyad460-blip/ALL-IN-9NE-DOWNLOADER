@@ -212,7 +212,7 @@ data class AppSettings(
     val defaultQuality: DownloadFormat = DownloadFormat.HD_1080,
     val autoPasteClipboard: Boolean = true,
     val autoSaveToGallery: Boolean = true,
-    val demoModeEnabled: Boolean = true,
+    val demoModeEnabled: Boolean = false,
     val backendBaseUrl: String = ""
 )
 

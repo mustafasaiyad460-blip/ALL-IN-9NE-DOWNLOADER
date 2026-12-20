@@ -22,7 +22,7 @@ class SettingsStore(private val context: Context) {
         val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
         val AUTO_PASTE = booleanPreferencesKey("auto_paste_clipboard")
         val AUTO_SAVE_GALLERY = booleanPreferencesKey("auto_save_gallery")
-        val DEMO_MODE = booleanPreferencesKey("demo_mode_enabled")
+        val DEMO_MODE = booleanPreferencesKey("demo_mode_enabled_v2")
         val BACKEND_URL = stringPreferencesKey("backend_base_url")
     }
 
@@ -32,7 +32,7 @@ class SettingsStore(private val context: Context) {
             defaultQuality = DownloadFormat.fromId(prefs[Keys.DEFAULT_QUALITY] ?: DownloadFormat.HD_1080.id),
             autoPasteClipboard = prefs[Keys.AUTO_PASTE] ?: true,
             autoSaveToGallery = prefs[Keys.AUTO_SAVE_GALLERY] ?: true,
-            demoModeEnabled = prefs[Keys.DEMO_MODE] ?: true,
+            demoModeEnabled = prefs[Keys.DEMO_MODE] ?: false,
             backendBaseUrl = prefs[Keys.BACKEND_URL] ?: ""
         )
     }

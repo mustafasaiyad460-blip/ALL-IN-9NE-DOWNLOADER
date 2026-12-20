@@ -66,4 +66,29 @@ class ExampleUnitTest {
         assertTrue(result.isValid)
         assertTrue(result.isDirectMedia)
     }
+
+    @Test
+    fun extractsAndUnescapesVideoUrlFromInstagramEmbedHtml() {
+        val fetcher = com.example.data.media.MediaFetcherRepository()
+        val sampleHtml = """
+            <script>
+            {"video_url":"https:\/\/scontent.cdninstagram.com\/v\/t50\/reel.mp4?efg=abc\u0026oh=123\u0026oe=456"}
+            </script>
+        """.trimIndent()
+        val extracted = fetcher.extractVideoUrlFromHtml(sampleHtml)
+        assertEquals(
+            "https://scontent.cdninstagram.com/v/t50/reel.mp4?efg=abc&oh=123&oe=456",
+            extracted
+        )
+    }
+
+    @Test
+    fun extractsOgVideoMetaAndDecodesHtmlEntities() {
+        val fetcher = com.example.data.media.MediaFetcherRepository()
+        val sampleHtml = """
+            <meta property="og:video:secure_url" content="https://cdn.example.com/reel.mp4?a=1&amp;b=2" />
+        """.trimIndent()
+        val extracted = fetcher.extractVideoUrlFromHtml(sampleHtml)
+        assertEquals("https://cdn.example.com/reel.mp4?a=1&b=2", extracted)
+    }
 }

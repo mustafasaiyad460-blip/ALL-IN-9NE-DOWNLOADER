@@ -140,9 +140,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _aiResultState = MutableStateFlow<AiResultState>(AiResultState.Idle)
     val aiResultState: StateFlow<AiResultState> = _aiResultState.asStateFlow()
 
-    // Settings state
+    // Settings & API Key Gate state
     private val _connectionState = MutableStateFlow<GeminiConnectionState>(GeminiConnectionState.Idle)
     val connectionState: StateFlow<GeminiConnectionState> = _connectionState.asStateFlow()
+
+    private val _isVerifyingGateKey = MutableStateFlow(false)
+    val isVerifyingGateKey: StateFlow<Boolean> = _isVerifyingGateKey.asStateFlow()
+
+    private val _gateError = MutableStateFlow<String?>(null)
+    val gateError: StateFlow<String?> = _gateError.asStateFlow()
 
     private var hasAppliedInitialQuality = false
     private var lastAutoPastedClip = ""
@@ -264,6 +270,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 backendBaseUrl = currentSettings.backendBaseUrl
             )
             _fetchState.value = result
+        }
+    }
+
+    fun openBackendSettings() {
+        _currentTab.value = AppTab.SETTINGS
+    }
+
+    fun verifyAndUnlockWithApiKey(rawKey: String) {
+        val cleaned = rawKey.trim()
+        if (cleaned.isEmpty()) {
+            _gateError.value = "Please paste your Gemini API key from Google AI Studio."
+            return
+        }
+        viewModelScope.launch {
+            _isVerifyingGateKey.value = true
+            _gateError.value = null
+            when (val result = geminiService.testConnection(cleaned)) {
+                is GeminiConnectionState.Connected -> {
+                    apiKeyStore.saveKey(cleaned)
+                    _maskedGeminiKey.value = apiKeyStore.maskedKey()
+                    _connectionState.value = result
+                    _gateError.value = null
+                    emitMessage("Gemini connected (${result.latencyMs}ms) — App unlocked!")
+                }
+                is GeminiConnectionState.Error -> {
+                    _gateError.value = result.message
+                }
+                else -> Unit
+            }
+            _isVerifyingGateKey.value = false
         }
     }
 

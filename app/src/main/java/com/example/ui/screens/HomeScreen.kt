@@ -107,7 +107,8 @@ fun HomeScreen(
     onSelectSampleReel: (ReelMetadata) -> Unit,
     onSelectFormat: (DownloadFormat) -> Unit,
     onDownloadClick: (ReelMetadata) -> Unit,
-    onEnableDemoAndRetry: () -> Unit,
+    onRetryFetch: () -> Unit,
+    onOpenBackendSettings: () -> Unit,
     onCancelTask: (String) -> Unit,
     onRetryTask: (String) -> Unit,
     onRemoveTask: (String) -> Unit,
@@ -177,7 +178,11 @@ fun HomeScreen(
                             }
 
                             StatusPillBadge(
-                                text = if (settings.demoModeEnabled) "Demo" else "Live API",
+                                text = when {
+                                    settings.demoModeEnabled -> "Demo"
+                                    settings.backendBaseUrl.isNotBlank() -> "Backend API"
+                                    else -> "Live Direct"
+                                },
                                 color = if (settings.demoModeEnabled) extended.warning else extended.success,
                                 containerColor = if (settings.demoModeEnabled) {
                                     extended.warningContainer
@@ -405,26 +410,28 @@ fun HomeScreen(
             }
         }
 
-        // Quick Demo Sample Reels Strip
-        item {
-            Column {
-                SectionHeader(
-                    title = "Try a Sample Reel",
-                    subtitle = "Tap any public sample to preview, download & analyze instantly"
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    demoReels.forEach { sample ->
-                        SampleReelChip(
-                            reel = sample,
-                            selected = (fetchState as? MediaFetchState.Success)?.metadata?.shortcode == sample.shortcode,
-                            onClick = { onSelectSampleReel(sample) }
-                        )
+        // Show sample Reels ONLY when the user explicitly turns on Demo Mode in Settings
+        if (settings.demoModeEnabled) {
+            item {
+                Column {
+                    SectionHeader(
+                        title = "Demo Preview Samples",
+                        subtitle = "Demo Mode is ON — real Instagram links still fetch live"
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        demoReels.forEach { sample ->
+                            SampleReelChip(
+                                reel = sample,
+                                selected = (fetchState as? MediaFetchState.Success)?.metadata?.shortcode == sample.shortcode,
+                                onClick = { onSelectSampleReel(sample) }
+                            )
+                        }
                     }
                 }
             }
@@ -459,19 +466,25 @@ fun HomeScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
-                        if (fetchState.canUseDemo) {
-                            Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(10.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(
-                                onClick = onEnableDemoAndRetry,
-                                modifier = Modifier.testTag("switch_demo_mode_button")
+                                onClick = onRetryFetch,
+                                modifier = Modifier.testTag("retry_fetch_button")
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    imageVector = Icons.Rounded.Refresh,
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("Enable Demo Mode & Retry")
+                                Text("Retry")
+                            }
+                            TextButton(
+                                onClick = onOpenBackendSettings,
+                                modifier = Modifier.testTag("open_backend_settings_button")
+                            ) {
+                                Text("Set Backend URL")
                             }
                         }
                     }
