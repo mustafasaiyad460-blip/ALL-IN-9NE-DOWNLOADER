@@ -29,7 +29,7 @@
 
     <!-- AI Tools -->
     <string name="ai_title">Gemini AI Studio</string>
-    <string name="ai_subtitle">Summarize, script, categorize, translate, and write viral copy with gemini-2.5-flash.</string>
+    <string name="ai_subtitle">Summarize, script, categorize, translate, and write viral copy with gemini-3.5-flash-lite.</string>
     <string name="ai_key_missing_banner">Add your free Gemini API key in Settings to unlock live AI analysis.</string>
     <string name="ai_open_settings">Open Settings</string>
 

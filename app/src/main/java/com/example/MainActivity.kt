@@ -1,12 +1,18 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
@@ -44,7 +50,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -53,8 +61,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.AppTab
 import com.example.domain.DownloadStatus
+import com.example.domain.ReelMetadata
 import com.example.ui.MainViewModel
 import com.example.ui.components.ReelPlayerDialog
+import com.example.ui.components.WebViewMediaSnifferDialog
 import com.example.ui.screens.AiToolsScreen
 import com.example.ui.screens.ApiKeyGateScreen
 import com.example.ui.screens.DownloadsScreen
@@ -138,6 +148,64 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val isVerifyingGateKey by viewModel.isVerifyingGateKey.collectAsStateWithLifecycle()
     val gateError by viewModel.gateError.collectAsStateWithLifecycle()
+    val webExtractorUrl by viewModel.webExtractorUrl.collectAsStateWithLifecycle()
+
+    var pendingPermissionDownload by remember { mutableStateOf<Pair<ReelMetadata, Boolean>?>(null) }
+
+    val legacyStorageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingPermissionDownload
+        pendingPermissionDownload = null
+        if (pending != null) {
+            if (granted) {
+                if (pending.second) viewModel.downloadFromWebExtractor(pending.first)
+                else viewModel.requestDownload(pending.first)
+            } else {
+                viewModel.emitMessage("Storage permission is required on Android 9 and below to save videos to Gallery.")
+            }
+        }
+    }
+
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val pending = pendingPermissionDownload
+        pendingPermissionDownload = null
+        if (!granted) {
+            viewModel.emitMessage("Notification permission denied — download progress is still visible in the app.")
+        }
+        if (pending != null) {
+            if (pending.second) viewModel.downloadFromWebExtractor(pending.first)
+            else viewModel.requestDownload(pending.first)
+        }
+    }
+
+    fun startDownloadWithPermissions(metadata: ReelMetadata, fromWebExtractor: Boolean = false) {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
+            val hasStorage = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasStorage) {
+                pendingPermissionDownload = metadata to fromWebExtractor
+                legacyStorageLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                return
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNotif = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasNotif) {
+                pendingPermissionDownload = metadata to fromWebExtractor
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                return
+            }
+        }
+        if (fromWebExtractor) viewModel.downloadFromWebExtractor(metadata)
+        else viewModel.requestDownload(metadata)
+    }
 
     val activeQueueCount = downloadTasks.count {
         it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED
@@ -278,8 +346,9 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onFetchPreview = { viewModel.fetchPreview() },
                                 onSelectSampleReel = viewModel::selectSampleReel,
                                 onSelectFormat = viewModel::selectFormat,
-                                onDownloadClick = { viewModel.requestDownload(it) },
+                                onDownloadClick = { startDownloadWithPermissions(it, fromWebExtractor = false) },
                                 onRetryFetch = { viewModel.fetchPreview() },
+                                onOpenWebExtractor = { viewModel.openWebExtractor(it) },
                                 onOpenBackendSettings = viewModel::openBackendSettings,
                                 onCancelTask = viewModel::cancelTask,
                                 onRetryTask = viewModel::retryTask,
@@ -374,6 +443,15 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
             onToggleFavorite = { viewModel.toggleFavorite(reel) },
             onShare = { Formatters.shareReel(context, reel) },
             onAnalyzeWithAi = { viewModel.analyzeReelWithAi(reel) }
+        )
+    }
+
+    // Built-in Fallback WebView Media Sniffer Dialog
+    webExtractorUrl?.let { targetUrl ->
+        WebViewMediaSnifferDialog(
+            initialUrl = targetUrl,
+            onDismiss = viewModel::closeWebExtractor,
+            onDownloadDetected = { meta -> startDownloadWithPermissions(meta, fromWebExtractor = true) }
         )
     }
 }

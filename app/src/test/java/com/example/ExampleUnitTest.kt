@@ -23,9 +23,25 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun rejectsNonInstagramUrl() {
+    fun acceptsSocialWebPageForBrowserExtractor() {
         val result = InstagramUrlParser.validateAndClean("https://example.com/watch?v=12345")
+        assertTrue(result.isValid)
+        assertTrue(result.isWebPage)
+    }
+
+    @Test
+    fun rejectsNonHttpSchemeUrl() {
+        val result = InstagramUrlParser.validateAndClean("ftp://example.com/video.mp4")
         assertFalse(result.isValid)
+    }
+
+    @Test
+    fun usesGemini35FlashLiteModelAndEndpoint() {
+        assertEquals("gemini-3.5-flash-lite", GeminiApiService.MODEL_ID)
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
+            GeminiApiService.ENDPOINT
+        )
     }
 
     @Test
@@ -90,5 +106,13 @@ class ExampleUnitTest {
         """.trimIndent()
         val extracted = fetcher.extractVideoUrlFromHtml(sampleHtml)
         assertEquals("https://cdn.example.com/reel.mp4?a=1&b=2", extracted)
+    }
+
+    @Test
+    fun detectsDirectVideoStreamsAndIgnoresManifestsOrChunks() {
+        assertTrue(com.example.ui.components.isLikelyVideoStreamUrl("https://cdn.example.com/v/reel.mp4?oh=123"))
+        assertTrue(com.example.ui.components.isLikelyVideoStreamUrl("https://video.example.com/play?mime=video%2Fmp4"))
+        assertFalse(com.example.ui.components.isLikelyVideoStreamUrl("https://cdn.example.com/stream/playlist.m3u8"))
+        assertFalse(com.example.ui.components.isLikelyVideoStreamUrl("https://cdn.example.com/v/reel.mp4?bytestart=0&byteend=512"))
     }
 }

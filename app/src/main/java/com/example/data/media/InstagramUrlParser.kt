@@ -99,16 +99,31 @@ object InstagramUrlParser {
         }
 
         if (host !in ALLOWED_HOSTS) {
+            // Allow other public http/https social/video pages so users can pass them to
+            // a Cobalt/yt-dlp backend or open them in the built-in WebView Media Sniffer.
+            if (host.contains('.')) {
+                val safeId = (host.substringBefore('.') + "_" + path.substringAfterLast('/'))
+                    .replace(Regex("[^A-Za-z0-9_-]"), "_")
+                    .trim('_')
+                    .take(24)
+                    .ifBlank { "web_${urlCandidate.hashCode().toUInt()}" }
+                return UrlValidationResult(
+                    isValid = true,
+                    canonicalUrl = urlCandidate,
+                    shortcode = safeId,
+                    isWebPage = true
+                )
+            }
             return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Paste a public instagram.com Reel link or a direct .mp4 / .mp3 video URL."
+                errorMessage = "Paste a valid Instagram Reel, social video page, or direct .mp4 / .mp3 URL."
             )
         }
 
         val match = REEL_PATH_REGEX.matchEntire(path)
             ?: return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Link must point to a public Reel (/reel/... or /reels/...)."
+                errorMessage = "Instagram link must point to a public Reel or post (/reel/..., /reels/..., /p/...)."
             )
 
         val kindSegment = match.groupValues[1].lowercase()
@@ -141,6 +156,12 @@ object InstagramUrlParser {
     }
 
     fun looksLikeInstagramUrl(text: String?): Boolean {
+        if (text.isNullOrBlank()) return false
+        val res = validateAndClean(text)
+        return res.isValid && !res.isWebPage
+    }
+
+    fun looksLikeAnyVideoUrl(text: String?): Boolean {
         if (text.isNullOrBlank()) return false
         return validateAndClean(text).isValid
     }

@@ -54,6 +54,91 @@ object GallerySaver {
         }
     }
 
+    /**
+     * Publishes a completed DownloadManager URI (content:// or file://) into the Gallery
+     * (Movies/AllInOneDownload or Music/AllInOneDownload) using MediaStore on Android 10+.
+     */
+    suspend fun saveUriToGallery(
+        context: Context,
+        sourceUri: Uri,
+        displayTitle: String,
+        format: DownloadFormat
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val cleanBase = displayTitle
+            .replace(Regex("[^A-Za-z0-9 _-]"), "")
+            .trim()
+            .replace(Regex("\\s+"), "_")
+            .take(48)
+            .ifBlank { "Video_${System.currentTimeMillis()}" }
+        val fileName = "${cleanBase}_${System.currentTimeMillis() % 10000}.${format.extension}"
+
+        return@withContext try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val isAudio = format.isAudio
+                val collection: Uri = if (isAudio) {
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
+                val relativePath = if (isAudio) {
+                    "${Environment.DIRECTORY_MUSIC}/$FOLDER_NAME"
+                } else {
+                    "${Environment.DIRECTORY_MOVIES}/$FOLDER_NAME"
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, format.mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val destUri = resolver.insert(collection, values)
+                    ?: return@withContext Result.failure(IllegalStateException("Could not create Gallery entry."))
+                try {
+                    val inputStream = resolver.openInputStream(sourceUri)
+                        ?: throw IllegalStateException("Could not read downloaded file.")
+                    val outStream = resolver.openOutputStream(destUri)
+                        ?: throw IllegalStateException("Could not open Gallery output stream.")
+                    inputStream.use { input ->
+                        outStream.use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                output.write(buffer, 0, read)
+                            }
+                            output.flush()
+                        }
+                    }
+                    resolver.update(destUri, ContentValues().apply {
+                        put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    }, null, null)
+                    Result.success(destUri.toString())
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(destUri, null, null) }
+                    Result.failure(e)
+                }
+            } else {
+                val filePath = sourceUri.path
+                if (!filePath.isNullOrBlank() && File(filePath).exists()) {
+                    MediaScannerConnection.scanFile(
+                        context,
+                        arrayOf(filePath),
+                        arrayOf(format.mimeType),
+                        null
+                    )
+                    Result.success(sourceUri.toString())
+                } else {
+                    Result.failure(IllegalStateException("Downloaded file path is unavailable."))
+                }
+            }
+        } catch (e: SecurityException) {
+            Result.failure(IllegalStateException("Storage permission denied while saving to Gallery."))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     private fun saveViaMediaStoreApi29(
         context: Context,
         sourceFile: File,

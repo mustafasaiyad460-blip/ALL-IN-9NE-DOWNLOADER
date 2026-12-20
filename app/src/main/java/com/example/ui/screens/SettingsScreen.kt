@@ -335,16 +335,23 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Media Fetch Backend",
+                            text = "Video Extractor API (Cobalt / yt-dlp)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
 
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Optional primary extractor for Instagram Reels & social videos. Supports both Cobalt API endpoints and yt-dlp /api/fetch-reel servers. If left blank, the built-in Browser Extractor captures streams directly.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Spacer(Modifier.height(10.dp))
                     SettingsSwitchRow(
                         title = "Show Demo Samples (Optional)",
-                        subtitle = "OFF by default. Real Instagram Reels always fetch live; turn ON only to show sample UI cards",
+                        subtitle = "OFF by default. Real video links always fetch live; turn ON only to preview sample UI cards",
                         checked = settings.demoModeEnabled,
                         onCheckedChange = onSetDemoMode,
                         testTag = "demo_mode_switch"
@@ -354,8 +361,8 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = backendUrlDraft,
                         onValueChange = { backendUrlDraft = it },
-                        label = { Text("Custom /api/fetch-reel Endpoint") },
-                        placeholder = { Text("https://your-server.example/api/fetch-reel") },
+                        label = { Text("Cobalt or yt-dlp Extractor API URL") },
+                        placeholder = { Text("https://your-cobalt-or-ytdlp.example") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(

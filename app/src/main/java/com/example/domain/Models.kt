@@ -123,7 +123,8 @@ data class ReelMetadata(
     val audioUrlMp3: String? = null,
     val suggestedCategory: String? = null,
     val isDemo: Boolean = false,
-    val isDirectMedia: Boolean = false
+    val isDirectMedia: Boolean = false,
+    val refererUrl: String? = null
 ) {
     fun estimatedSizeBytes(format: DownloadFormat): Long =
         if (isDirectMedia) baseSizeBytes1080p.coerceAtLeast(180_000L)
@@ -157,6 +158,7 @@ data class UrlValidationResult(
     val shortcode: String = "",
     val removedParams: List<String> = emptyList(),
     val isDirectMedia: Boolean = false,
+    val isWebPage: Boolean = false,
     val errorMessage: String? = null
 )
 
@@ -183,13 +185,19 @@ sealed interface MediaFetchState {
     data object Idle : MediaFetchState
     data object Loading : MediaFetchState
     data class Success(val metadata: ReelMetadata) : MediaFetchState
-    data class Error(val title: String, val message: String, val canUseDemo: Boolean = false) : MediaFetchState
+    data class Error(
+        val title: String,
+        val message: String,
+        val canUseDemo: Boolean = false,
+        val canOpenWebExtractor: Boolean = false,
+        val targetUrl: String? = null
+    ) : MediaFetchState
 }
 
 sealed interface GeminiConnectionState {
     data object Idle : GeminiConnectionState
     data object Testing : GeminiConnectionState
-    data class Connected(val latencyMs: Long, val model: String = "gemini-2.5-flash") : GeminiConnectionState
+    data class Connected(val latencyMs: Long, val model: String = "gemini-3.5-flash-lite") : GeminiConnectionState
     data class Error(val message: String) : GeminiConnectionState
 }
 

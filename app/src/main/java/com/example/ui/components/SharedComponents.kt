@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -61,12 +62,12 @@ fun GradientActionButton(
     val activeAlpha = if (enabled) 1f else 0.45f
     Box(
         modifier = modifier
-            .height(52.dp)
+            .heightIn(min = 52.dp)
             .clip(shape)
             .background(brush = brush, alpha = activeAlpha)
             .clickable(enabled = enabled && !isLoading, onClick = onClick)
             .testTag(testTag)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         contentAlignment = Alignment.Center
     ) {
         if (isLoading) {
@@ -272,7 +273,7 @@ fun AiModelBadge(
                 modifier = Modifier.size(13.dp)
             )
             Text(
-                text = if (hasKey) "gemini-2.5-flash" else "API key needed",
+                text = if (hasKey) "gemini-3.5-flash-lite" else "API key needed",
                 style = MaterialTheme.typography.labelMedium,
                 color = if (hasKey) extended.aiAccent else extended.warning,
                 maxLines = 1

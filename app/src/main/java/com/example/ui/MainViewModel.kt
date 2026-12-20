@@ -105,6 +105,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _duplicateCandidate = MutableStateFlow<Pair<ReelMetadata, SavedReelEntity>?>(null)
     val duplicateCandidate: StateFlow<Pair<ReelMetadata, SavedReelEntity>?> = _duplicateCandidate.asStateFlow()
 
+    private val _webExtractorUrl = MutableStateFlow<String?>(null)
+    val webExtractorUrl: StateFlow<String?> = _webExtractorUrl.asStateFlow()
+
     // Downloads library state
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -220,7 +223,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         onUrlInputChanged(clip)
-        if (InstagramUrlParser.looksLikeInstagramUrl(clip)) {
+        if (InstagramUrlParser.looksLikeAnyVideoUrl(clip)) {
             fetchPreview(clip)
         }
     }
@@ -275,6 +278,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openBackendSettings() {
         _currentTab.value = AppTab.SETTINGS
+    }
+
+    fun openWebExtractor(overrideUrl: String? = null) {
+        val raw = (overrideUrl ?: _urlInput.value).trim()
+        val check = InstagramUrlParser.validateAndClean(raw)
+        val target = when {
+            check.isValid -> check.canonicalUrl
+            raw.startsWith("https://", true) || raw.startsWith("http://", true) -> raw
+            else -> {
+                emitMessage("Paste a public video URL first to open the Browser Extractor.")
+                return
+            }
+        }
+        _webExtractorUrl.value = target
+    }
+
+    fun closeWebExtractor() {
+        _webExtractorUrl.value = null
+    }
+
+    fun downloadFromWebExtractor(metadata: ReelMetadata) {
+        _webExtractorUrl.value = null
+        _fetchState.value = MediaFetchState.Success(metadata)
+        _currentTab.value = AppTab.HOME
+        requestDownload(metadata, DownloadFormat.HD_1080)
     }
 
     fun verifyAndUnlockWithApiKey(rawKey: String) {

@@ -1,6 +1,6 @@
 {
   "name": "All in One Download",
-  "description": "Download public Instagram Reels, organize saved media with a built-in player, and analyze Reels using Gemini 2.5 Flash AI tools.",
+  "description": "Download public Instagram Reels and HD videos, organize saved media with a built-in player, and analyze Reels using Gemini 3.5 Flash-Lite AI tools.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

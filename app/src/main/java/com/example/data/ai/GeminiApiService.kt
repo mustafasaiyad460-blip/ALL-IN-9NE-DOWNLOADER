@@ -33,8 +33,10 @@ sealed interface GeminiWebSearchResult {
 }
 
 /**
- * Cleanly separated Gemini AI Layer targeting gemini-2.5-flash via the official
+ * Cleanly separated Gemini AI Layer targeting gemini-3.5-flash-lite via the official
  * Google Generative Language REST API with Google Search Grounding support.
+ * Used strictly for AI features (URL cleanup from text, titles, captions, hashtags,
+ * summaries, scripts, translation, categorization, and web search) — never for downloading video files.
  */
 class GeminiApiService {
     private val httpClient = OkHttpClient.Builder()
@@ -48,9 +50,9 @@ class GeminiApiService {
     suspend fun testConnection(apiKey: String): GeminiConnectionState {
         val cleaned = apiKey.trim()
         if (cleaned.isEmpty()) {
-            return GeminiConnectionState.Error("Please set your Gemini API key in Settings or AI Studio Secrets.")
+            return GeminiConnectionState.Error("Please enter your Gemini API key from Google AI Studio.")
         }
-        return when (val result = generateText(cleaned, "Reply with the single word: Ready", maxOutputTokens = 24)) {
+        return when (val result = generateText(cleaned, "Reply with OK", maxOutputTokens = 16)) {
             is GeminiCallResult.Success -> GeminiConnectionState.Connected(
                 latencyMs = result.latencyMs,
                 model = MODEL_ID
@@ -60,7 +62,35 @@ class GeminiApiService {
     }
 
     /**
-     * Uses Gemini 2.5 Flash with live Google Search Grounding to discover public videos,
+     * Uses Gemini 3.5 Flash-Lite strictly for text parsing to extract a clean media URL
+     * from messy share messages or captions. Never fetches video bytes.
+     */
+    suspend fun extractCleanUrlFromText(apiKey: String, rawText: String): String? {
+        val cleanedKey = apiKey.trim()
+        val text = rawText.trim()
+        if (cleanedKey.isEmpty() || text.isEmpty()) return null
+        val prompt = """
+            Extract ONLY the single most relevant public video or social media URL from the text below.
+            Remove tracking parameters if obvious. Return ONLY the raw https:// URL with no extra words, quotes, or markdown.
+            If there is no URL, return NONE.
+
+            Text:
+            $text
+        """.trimIndent()
+        return when (val res = generateText(cleanedKey, prompt, maxOutputTokens = 128)) {
+            is GeminiCallResult.Success -> {
+                val candidate = Regex("https?://[^\\s\"'<>\\])]+", RegexOption.IGNORE_CASE)
+                    .find(res.text)
+                    ?.value
+                    ?.trimEnd('.', ',', ';')
+                candidate?.takeIf { it.startsWith("http", ignoreCase = true) }
+            }
+            is GeminiCallResult.Failure -> null
+        }
+    }
+
+    /**
+     * Uses Gemini 3.5 Flash-Lite with live Google Search Grounding to discover public videos,
      * Reels, creators, or direct public HD MP4 links on the web.
      */
     suspend fun searchWebForVideos(
@@ -359,11 +389,15 @@ class GeminiApiService {
                 GeminiCallResult.Success(text = firstText, latencyMs = elapsed)
             }
         } catch (_: UnknownHostException) {
-            GeminiCallResult.Failure("No internet connection. Connect to the internet to run Gemini AI.")
+            GeminiCallResult.Failure("You appear to be offline. Check your internet connection and try again.")
+        } catch (_: java.net.ConnectException) {
+            GeminiCallResult.Failure("Could not reach Gemini servers. Check your internet connection or VPN.")
+        } catch (_: java.net.NoRouteToHostException) {
+            GeminiCallResult.Failure("Network unreachable. Connect to Wi-Fi or mobile data and retry.")
         } catch (_: SocketTimeoutException) {
-            GeminiCallResult.Failure("Gemini request timed out. Please try again.")
+            GeminiCallResult.Failure("Gemini request timed out. Please check your connection and try again.")
         } catch (e: IOException) {
-            GeminiCallResult.Failure(e.localizedMessage ?: "Network error while contacting Gemini API.")
+            GeminiCallResult.Failure("Network error while contacting Gemini: ${e.localizedMessage ?: "connection lost"}.")
         } catch (e: Exception) {
             GeminiCallResult.Failure(e.localizedMessage ?: "Failed to process Gemini response.")
         }
@@ -384,28 +418,38 @@ class GeminiApiService {
             ?.trim()
             .orEmpty()
 
-    private fun parseErrorResponse(code: Int, bodyString: String): GeminiCallResult.Failure {
-        val apiErrorMessage = runCatching {
-            JSONObject(bodyString).optJSONObject("error")?.optString("message").orEmpty()
-        }.getOrDefault("")
-        return when (code) {
-            400 -> GeminiCallResult.Failure(
-                message = if (apiErrorMessage.contains("API key", ignoreCase = true)) {
-                    "Your Gemini API key appears invalid. Double-check the key in Settings."
-                } else {
-                    apiErrorMessage.ifBlank { "Bad request sent to Gemini API (HTTP 400)." }
-                },
-                needsApiKey = apiErrorMessage.contains("API key", ignoreCase = true)
+    internal fun parseErrorResponse(code: Int, bodyString: String): GeminiCallResult.Failure {
+        val apiError = runCatching { JSONObject(bodyString).optJSONObject("error") }.getOrNull()
+        val apiErrorMessage = apiError?.optString("message").orEmpty()
+        val apiErrorStatus = apiError?.optString("status").orEmpty()
+        val looksLikeInvalidKey = apiErrorMessage.contains("API key", ignoreCase = true) ||
+            apiErrorMessage.contains("API_KEY_INVALID", ignoreCase = true) ||
+            bodyString.contains("API_KEY_INVALID", ignoreCase = true) ||
+            bodyString.contains("API key not valid", ignoreCase = true)
+        val looksLikeQuota = apiErrorMessage.contains("quota", ignoreCase = true) ||
+            apiErrorMessage.contains("rate limit", ignoreCase = true) ||
+            apiErrorStatus.equals("RESOURCE_EXHAUSTED", ignoreCase = true)
+
+        return when {
+            looksLikeQuota || code == 429 -> GeminiCallResult.Failure(
+                message = "API quota or rate limit exceeded (HTTP $code). Wait a moment or check your usage quota in Google AI Studio."
             )
-            401, 403 -> GeminiCallResult.Failure(
-                message = "API key rejected (HTTP $code). Verify permissions in Google AI Studio.",
+            looksLikeInvalidKey || code == 401 -> GeminiCallResult.Failure(
+                message = "Invalid Gemini API key. Double-check the key copied from Google AI Studio and try again.",
                 needsApiKey = true
             )
-            429 -> GeminiCallResult.Failure(
-                message = "Free-tier rate limit reached (HTTP 429). Wait a few seconds and retry."
+            code == 403 -> GeminiCallResult.Failure(
+                message = "Access denied for this API key (HTTP 403). Make sure Generative Language API is enabled in Google AI Studio.",
+                needsApiKey = true
             )
-            503, 504 -> GeminiCallResult.Failure(
-                message = "Gemini is temporarily busy (HTTP $code). Please try again shortly."
+            code == 404 -> GeminiCallResult.Failure(
+                message = "Model '$MODEL_ID' was not found for this key (HTTP 404). ${apiErrorMessage.ifBlank { "Please verify your API key in Google AI Studio." }}"
+            )
+            code == 400 -> GeminiCallResult.Failure(
+                message = apiErrorMessage.ifBlank { "Invalid request sent to Gemini API (HTTP 400)." }
+            )
+            code in setOf(500, 502, 503, 504) -> GeminiCallResult.Failure(
+                message = "Gemini service is temporarily busy (HTTP $code). Please retry in a few seconds."
             )
             else -> GeminiCallResult.Failure(
                 message = apiErrorMessage.ifBlank { "Gemini request failed (HTTP $code)." }
@@ -414,8 +458,8 @@ class GeminiApiService {
     }
 
     companion object {
-        const val MODEL_ID = "gemini-2.5-flash"
-        private const val ENDPOINT =
+        const val MODEL_ID = "gemini-3.5-flash-lite"
+        const val ENDPOINT =
             "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_ID:generateContent"
     }
 }

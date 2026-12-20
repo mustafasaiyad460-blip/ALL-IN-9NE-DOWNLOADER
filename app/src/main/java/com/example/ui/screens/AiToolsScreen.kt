@@ -130,7 +130,7 @@ fun AiToolsScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Gemini 2.5 Flash • Live Web Search",
+                        text = "Gemini 3.5 Flash-Lite • Live Web Search",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -319,7 +319,7 @@ fun AiToolsScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "gemini-2.5-flash + Google Search • ${webSearchState.latencyMs}ms",
+                                            text = "gemini-3.5-flash-lite + Google Search • ${webSearchState.latencyMs}ms",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -599,7 +599,7 @@ fun AiToolsScreen(
                                             color = extended.aiAccent
                                         )
                                         val meta = buildString {
-                                            append("gemini-2.5-flash • ${aiResultState.latencyMs}ms")
+                                            append("gemini-3.5-flash-lite • ${aiResultState.latencyMs}ms")
                                             aiResultState.detectedCategory?.let { append(" • Folder: $it") }
                                             aiResultState.targetLanguage?.let { append(" • $it") }
                                         }

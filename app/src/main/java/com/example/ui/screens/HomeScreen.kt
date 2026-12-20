@@ -108,6 +108,7 @@ fun HomeScreen(
     onSelectFormat: (DownloadFormat) -> Unit,
     onDownloadClick: (ReelMetadata) -> Unit,
     onRetryFetch: () -> Unit,
+    onOpenWebExtractor: (String?) -> Unit,
     onOpenBackendSettings: () -> Unit,
     onCancelTask: (String) -> Unit,
     onRetryTask: (String) -> Unit,
@@ -180,8 +181,8 @@ fun HomeScreen(
                             StatusPillBadge(
                                 text = when {
                                     settings.demoModeEnabled -> "Demo"
-                                    settings.backendBaseUrl.isNotBlank() -> "Backend API"
-                                    else -> "Live Direct"
+                                    settings.backendBaseUrl.isNotBlank() -> "Extractor API"
+                                    else -> "Live + Sniffer"
                                 },
                                 color = if (settings.demoModeEnabled) extended.warning else extended.success,
                                 containerColor = if (settings.demoModeEnabled) {
@@ -229,13 +230,13 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Paste Reel or Direct HD Video Link",
+                        text = "Paste Reel or Video Link",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Supports Instagram Reels & direct .mp4/.mp3 URLs • Auto-saves to Gallery",
+                        text = "Instagram Reels, social video pages & direct .mp4/.mp3 • Saves to Downloads & Gallery",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -317,7 +318,8 @@ fun HomeScreen(
                                     Spacer(Modifier.width(7.dp))
                                     Text(
                                         text = when {
-                                            result.isDirectMedia -> "Direct HD media ready • Saves to Gallery"
+                                            result.isDirectMedia -> "Direct HD media ready • Saves via DownloadManager"
+                                            result.isWebPage -> "Public page ready • Use Browser Extractor or API"
                                             result.removedParams.isNotEmpty() ->
                                                 "Valid Reel • Stripped: ${result.removedParams.joinToString(", ")}"
                                             else -> "Valid Reel link • ID ${result.shortcode}"
@@ -388,23 +390,47 @@ fun HomeScreen(
                     }
 
                     Spacer(Modifier.height(8.dp))
-                    TextButton(
-                        onClick = onOpenAiWebSearch,
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .testTag("home_gemini_web_search_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoAwesome,
-                            contentDescription = null,
-                            tint = extended.aiAccent,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "Find videos on the web with Gemini AI",
-                            color = extended.aiAccent
-                        )
+                        TextButton(
+                            onClick = onOpenAiWebSearch,
+                            modifier = Modifier.testTag("home_gemini_web_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = extended.aiAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                text = "AI Web Search",
+                                color = extended.aiAccent,
+                                maxLines = 1
+                            )
+                        }
+                        if (validation?.isValid == true && validation.isDirectMedia.not()) {
+                            TextButton(
+                                onClick = { onOpenWebExtractor(validation.canonicalUrl) },
+                                modifier = Modifier.testTag("home_open_sniffer_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = null,
+                                    tint = BrandOrange,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Browser Extractor",
+                                    color = BrandOrange,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -467,6 +493,17 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.onErrorContainer
                         )
                         Spacer(Modifier.height(10.dp))
+                        if (fetchState.canOpenWebExtractor) {
+                            GradientActionButton(
+                                text = "Open Browser Extractor",
+                                icon = Icons.Rounded.Search,
+                                brush = ReelHorizontalBrush,
+                                onClick = { onOpenWebExtractor(fetchState.targetUrl ?: urlInput) },
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "error_open_web_extractor_button"
+                            )
+                            Spacer(Modifier.height(6.dp))
+                        }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(
                                 onClick = onRetryFetch,
@@ -484,7 +521,7 @@ fun HomeScreen(
                                 onClick = onOpenBackendSettings,
                                 modifier = Modifier.testTag("open_backend_settings_button")
                             ) {
-                                Text("Set Backend URL")
+                                Text("Extractor API Settings")
                             }
                         }
                     }

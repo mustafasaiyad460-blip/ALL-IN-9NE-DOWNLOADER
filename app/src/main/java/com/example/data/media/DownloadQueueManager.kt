@@ -1,6 +1,8 @@
 package com.example.data.media
 
+import android.app.DownloadManager
 import android.content.Context
+import android.net.Uri
 import com.example.data.ReelRepository
 import com.example.data.local.SavedReelEntity
 import com.example.domain.DownloadFormat
@@ -34,7 +36,7 @@ class DownloadQueueManager(
     private val scope: CoroutineScope,
     private val onGallerySaved: (title: String, success: Boolean, message: String) -> Unit = { _, _, _ -> }
 ) {
-    // High-throughput pooled OkHttp client for fast, resilient HD downloads
+    // High-throughput pooled OkHttp client used if system DownloadManager cannot handle a stream
     private val httpClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
@@ -49,6 +51,7 @@ class DownloadQueueManager(
 
     private var activeJob: Job? = null
     private var activeTaskId: String? = null
+    private val activeSystemDownloadIds = mutableMapOf<String, Long>()
     private var autoSaveToGalleryProvider: () -> Boolean = { true }
 
     fun setAutoSaveToGalleryProvider(provider: () -> Boolean) {
@@ -69,6 +72,9 @@ class DownloadQueueManager(
     }
 
     fun cancel(taskId: String) {
+        activeSystemDownloadIds.remove(taskId)?.let { dmId ->
+            SystemDownloadHelper.cancel(context, dmId)
+        }
         if (activeTaskId == taskId) {
             activeJob?.cancel()
             activeJob = null
@@ -94,6 +100,9 @@ class DownloadQueueManager(
     }
 
     fun remove(taskId: String) {
+        activeSystemDownloadIds.remove(taskId)?.let { dmId ->
+            SystemDownloadHelper.cancel(context, dmId)
+        }
         if (activeTaskId == taskId) {
             activeJob?.cancel()
             activeJob = null
@@ -127,11 +136,32 @@ class DownloadQueueManager(
         }
         try {
             val streamUrl = task.metadata.mediaUrlFor(task.format)
-            val savedEntity = if (task.metadata.isDemo || streamUrl.isNullOrBlank()) {
-                runDemoDownload(task)
-            } else {
+            if (streamUrl.isNullOrBlank()) {
+                // Never generate fake/simulated downloads for missing streams!
+                throw IllegalStateException(
+                    if (task.metadata.isDemo) {
+                        "Demo sample items have no real video stream. Paste a real video link or open it in the Browser Extractor."
+                    } else {
+                        "No direct playable video stream URL found for this link. Open the page in the Browser Extractor or connect an Extractor API in Settings."
+                    }
+                )
+            }
+            if (!streamUrl.startsWith("https://", ignoreCase = true) &&
+                !streamUrl.startsWith("http://", ignoreCase = true)
+            ) {
+                throw IllegalStateException("Unsupported video URL scheme.")
+            }
+
+            // Primary real pipeline: Android DownloadManager (notification + Downloads/AllInOneDownload + MediaStore Gallery copy).
+            // Fallback real pipeline: OkHttp direct streaming + GallerySaver (if DownloadManager rejects the CDN or throws).
+            val savedEntity = try {
+                runSystemDownloadManager(task, streamUrl)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
                 runRealHttpDownloadWithRetry(task, streamUrl)
             }
+
             val insertedId = repository.saveReel(savedEntity)
             val savedToGallery = !savedEntity.galleryUri.isNullOrBlank()
             updateTask(task.id) {
@@ -149,10 +179,13 @@ class DownloadQueueManager(
                 onGallerySaved(
                     savedEntity.title,
                     true,
-                    "Saved directly to Gallery (AllInOneDownload)"
+                    "Saved to Downloads & Gallery (AllInOneDownload)"
                 )
             }
         } catch (_: CancellationException) {
+            activeSystemDownloadIds.remove(task.id)?.let { dmId ->
+                SystemDownloadHelper.cancel(context, dmId)
+            }
             updateTask(task.id) {
                 if (it.status == DownloadStatus.DOWNLOADING) {
                     it.copy(status = DownloadStatus.CANCELLED, speedBytesPerSec = 0L)
@@ -163,48 +196,117 @@ class DownloadQueueManager(
                 it.copy(
                     status = DownloadStatus.FAILED,
                     speedBytesPerSec = 0L,
-                    errorMessage = e.localizedMessage ?: "Download interrupted. Tap Retry to resume."
+                    errorMessage = e.localizedMessage ?: "Download failed. Tap Retry."
                 )
             }
         }
     }
 
-    private suspend fun runDemoDownload(task: DownloadTask): SavedReelEntity {
-        val total = task.metadata.estimatedSizeBytes(task.format)
-        val steps = 12
-        for (i in 1..steps) {
-            delay(90L)
-            val fraction = i.toFloat() / steps.toFloat()
-            val downloaded = (total * fraction).toLong()
-            val speed = (6_400_000L + (i * 350_000L) % 3_200_000L)
-            updateTask(task.id) {
-                it.copy(
-                    status = DownloadStatus.DOWNLOADING,
-                    progress = fraction,
-                    bytesDownloaded = downloaded,
-                    totalBytes = total,
-                    speedBytesPerSec = speed
-                )
-            }
-        }
-        return SavedReelEntity(
-            canonicalUrl = task.metadata.canonicalUrl,
-            originalUrl = task.metadata.originalUrl,
-            shortcode = task.metadata.shortcode,
+    private suspend fun runSystemDownloadManager(
+        task: DownloadTask,
+        streamUrl: String
+    ): SavedReelEntity = withContext(Dispatchers.IO) {
+        val downloadId = SystemDownloadHelper.enqueueDownload(
+            context = context,
+            streamUrl = streamUrl,
             title = task.metadata.title,
-            creatorHandle = task.metadata.creatorHandle,
-            caption = task.metadata.caption,
-            durationSeconds = task.metadata.durationSeconds,
-            formatId = task.format.id,
-            fileSizeBytes = total,
-            localFilePath = null,
-            galleryUri = null,
-            thumbnailUrl = task.metadata.thumbnailUrl,
-            thumbnailResName = task.metadata.thumbnailResName,
-            isDemo = true,
-            categoryTag = task.metadata.suggestedCategory ?: "Uncategorized",
-            downloadedAt = System.currentTimeMillis()
+            shortcode = task.metadata.shortcode,
+            format = task.format,
+            refererUrl = task.metadata.refererUrl
         )
+        activeSystemDownloadIds[task.id] = downloadId
+
+        var lastBytes = 0L
+        var lastTick = System.currentTimeMillis()
+        val deadline = System.currentTimeMillis() + 10 * 60 * 1000L // 10 min safety cap
+
+        try {
+            while (System.currentTimeMillis() < deadline) {
+                val info = SystemDownloadHelper.queryProgress(context, downloadId)
+                    ?: throw IllegalStateException("Download was removed from system manager.")
+
+                val now = System.currentTimeMillis()
+                val elapsed = (now - lastTick).coerceAtLeast(1L)
+                val speed = if (info.bytesDownloaded > lastBytes) {
+                    ((info.bytesDownloaded - lastBytes) * 1000L) / elapsed
+                } else 0L
+                val total = if (info.totalBytes > 0L) info.totalBytes else task.metadata.estimatedSizeBytes(task.format)
+                val progress = if (total > 0L) {
+                    (info.bytesDownloaded.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                } else 0f
+
+                when (info.status) {
+                    DownloadManager.STATUS_SUCCESSFUL -> {
+                        val localUriString = info.localUri
+                            ?: throw IllegalStateException("Downloaded file URI missing.")
+                        val parsedUri = Uri.parse(localUriString)
+                        val filePath = if (parsedUri.scheme == "file") parsedUri.path else null
+                        val finalSize = (filePath?.let { File(it).length() } ?: info.bytesDownloaded)
+                            .coerceAtLeast(info.bytesDownloaded)
+
+                        var exportedGalleryUri: String? = localUriString
+                        if (autoSaveToGalleryProvider()) {
+                            GallerySaver.saveUriToGallery(
+                                context = context,
+                                sourceUri = parsedUri,
+                                displayTitle = task.metadata.title,
+                                format = task.format
+                            ).onSuccess { mediaStoreUri ->
+                                exportedGalleryUri = mediaStoreUri
+                            }.onFailure { err ->
+                                onGallerySaved(
+                                    task.metadata.title,
+                                    false,
+                                    err.localizedMessage ?: "Saved in Downloads folder (Gallery copy skipped)"
+                                )
+                            }
+                        }
+
+                        return@withContext SavedReelEntity(
+                            canonicalUrl = task.metadata.canonicalUrl,
+                            originalUrl = task.metadata.originalUrl,
+                            shortcode = task.metadata.shortcode,
+                            title = task.metadata.title,
+                            creatorHandle = task.metadata.creatorHandle,
+                            caption = task.metadata.caption,
+                            durationSeconds = task.metadata.durationSeconds,
+                            formatId = task.format.id,
+                            fileSizeBytes = finalSize,
+                            localFilePath = filePath,
+                            galleryUri = exportedGalleryUri,
+                            thumbnailUrl = task.metadata.thumbnailUrl,
+                            thumbnailResName = task.metadata.thumbnailResName,
+                            isDemo = false,
+                            categoryTag = task.metadata.suggestedCategory ?: "Uncategorized",
+                            downloadedAt = System.currentTimeMillis()
+                        )
+                    }
+                    DownloadManager.STATUS_FAILED -> {
+                        throw IllegalStateException(
+                            SystemDownloadHelper.humanReadableFailureReason(info.reason)
+                        )
+                    }
+                    DownloadManager.STATUS_RUNNING, DownloadManager.STATUS_PENDING, DownloadManager.STATUS_PAUSED -> {
+                        updateTask(task.id) {
+                            it.copy(
+                                progress = progress,
+                                bytesDownloaded = info.bytesDownloaded,
+                                totalBytes = total.coerceAtLeast(info.bytesDownloaded),
+                                speedBytesPerSec = speed
+                            )
+                        }
+                        if (elapsed >= 350L) {
+                            lastBytes = info.bytesDownloaded
+                            lastTick = now
+                        }
+                    }
+                }
+                delay(400L)
+            }
+            throw IllegalStateException("Download timed out waiting for server response.")
+        } finally {
+            activeSystemDownloadIds.remove(task.id)
+        }
     }
 
     private suspend fun runRealHttpDownloadWithRetry(
@@ -230,21 +332,34 @@ class DownloadQueueManager(
         streamUrl: String
     ): SavedReelEntity = withContext(Dispatchers.IO) {
         val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
-        val safeName = "reel_${task.metadata.shortcode}_${System.currentTimeMillis()}.${task.format.extension}"
+        val safeName = SystemDownloadHelper.buildSafeFileName(
+            task.metadata.title,
+            task.metadata.shortcode,
+            task.format.extension
+        )
         val targetFile = File(downloadsDir, safeName)
 
-        val request = Request.Builder()
+        val requestBuilder = Request.Builder()
             .url(streamUrl)
             .header("Accept", "*/*")
-            .header("User-Agent", "Mozilla/5.0 (Android) AllInOneDownload/1.0")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            )
             .get()
-            .build()
+        if (!task.metadata.refererUrl.isNullOrBlank()) {
+            requestBuilder.header("Referer", task.metadata.refererUrl)
+        }
 
-        httpClient.newCall(request).execute().use { response ->
+        httpClient.newCall(requestBuilder.build()).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IllegalStateException("Server returned HTTP ${response.code} while downloading media.")
+                throw IllegalStateException("Media server returned HTTP ${response.code} while downloading video.")
             }
             val body = response.body ?: throw IllegalStateException("Empty response body from media server.")
+            val contentType = body.contentType()?.toString().orEmpty()
+            if (contentType.contains("text/html", ignoreCase = true)) {
+                throw IllegalStateException("Server returned a web page instead of a video file. Open it in the Browser Extractor.")
+            }
             val contentLength = body.contentLength().takeIf { it > 0L }
                 ?: task.metadata.estimatedSizeBytes(task.format)
 
@@ -283,7 +398,11 @@ class DownloadQueueManager(
                 }
             }
 
-            // Export directly to device Gallery (MediaStore) automatically when enabled
+            if (downloaded < 1024L) {
+                targetFile.delete()
+                throw IllegalStateException("Downloaded file was too small to be a valid video.")
+            }
+
             var exportedGalleryUri: String? = null
             if (autoSaveToGalleryProvider()) {
                 GallerySaver.saveToGallery(
