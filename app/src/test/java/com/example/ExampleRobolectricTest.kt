@@ -363,4 +363,83 @@ class ExampleRobolectricTest {
     assertTrue(res is MediaFetchState.Success)
     assertEquals("ANDROID_VR", (res as MediaFetchState.Success).metadata.sourceClientName)
   }
+
+  @Test
+  fun `builds plug-and-play yt-dlp info and download URLs and parses info response`() {
+    val fetcher = MediaFetcherRepository()
+    val infoUrl = fetcher.buildBackendInfoUrl(
+      "http://localhost:8000/",
+      "https://www.youtube.com/watch?v=u-KZg2Wx1jQ"
+    )
+    assertEquals(
+      "http://localhost:8000/info?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Du-KZg2Wx1jQ",
+      infoUrl
+    )
+
+    val mp4Url = fetcher.buildBackendDownloadUrl(
+      "http://localhost:8000",
+      "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      com.example.domain.DownloadFormat.SD_720
+    )
+    assertEquals(
+      "http://localhost:8000/download?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Du-KZg2Wx1jQ&quality=720&type=mp4",
+      mp4Url
+    )
+
+    val mp3Url = fetcher.buildBackendDownloadUrl(
+      "http://localhost:8000",
+      "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      com.example.domain.DownloadFormat.AUDIO_MP3
+    )
+    assertEquals(
+      "http://localhost:8000/download?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3Du-KZg2Wx1jQ&quality=best&type=mp3",
+      mp3Url
+    )
+
+    val infoJson = """
+      {
+        "title": "Spider-Man Clip",
+        "uploader": "MovieClips",
+        "thumbnail": "https://i.ytimg.com/vi/u-KZg2Wx1jQ/hqdefault.jpg",
+        "duration": 71,
+        "formats": [
+          {"height": 1080, "ext": "mp4", "filesize": 49700000},
+          {"height": 720, "ext": "mp4", "filesize": 30300000},
+          {"height": 480, "ext": "mp4", "filesize": 7700000},
+          {"type": "audio", "ext": "mp3", "filesize": 1100000}
+        ]
+      }
+    """.trimIndent()
+    val res = fetcher.parseBackendInfoJson(
+      bodyString = infoJson,
+      baseUrl = "http://localhost:8000",
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      shortcode = "u-KZg2Wx1jQ"
+    )
+    assertTrue(res is MediaFetchState.Success)
+    val meta = (res as MediaFetchState.Success).metadata
+    assertTrue(meta.isProxiedByBackend)
+    assertEquals("Spider-Man Clip", meta.title)
+    assertEquals("@MovieClips", meta.creatorHandle)
+    assertEquals(71, meta.durationSeconds)
+    assertEquals(mp4Url, meta.mediaUrlFor(com.example.domain.DownloadFormat.SD_720))
+    assertEquals(mp3Url, meta.mediaUrlFor(com.example.domain.DownloadFormat.AUDIO_MP3))
+  }
+
+  @Test
+  fun `blocks direct YouTube fetch when no backend proxy URL is configured`() {
+    val fetcher = MediaFetcherRepository()
+    val res = kotlinx.coroutines.runBlocking {
+      fetcher.fetchReel(
+        rawUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+        demoModeEnabled = false,
+        backendBaseUrl = ""
+      )
+    }
+    assertTrue(res is MediaFetchState.Error)
+    val err = res as MediaFetchState.Error
+    assertTrue(err.title.contains("Backend Server Required", ignoreCase = true))
+    assertTrue(err.message.contains("Backend Proxy Settings", ignoreCase = true))
+  }
 }

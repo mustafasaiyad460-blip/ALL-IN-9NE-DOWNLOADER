@@ -65,7 +65,11 @@ class DownloadQueueManager(
             metadata = metadata,
             format = format,
             status = DownloadStatus.QUEUED,
-            totalBytes = metadata.estimatedSizeBytes(format)
+            progress = 0f,
+            bytesDownloaded = 0L,
+            totalBytes = 0L,
+            isPreparing = true,
+            hasRealContentLength = false
         )
         _tasks.update { listOf(task) + it }
         kickQueue()
@@ -93,8 +97,11 @@ class DownloadQueueManager(
                 status = DownloadStatus.QUEUED,
                 progress = 0f,
                 bytesDownloaded = 0L,
+                totalBytes = 0L,
                 speedBytesPerSec = 0L,
-                errorMessage = null
+                errorMessage = null,
+                isPreparing = true,
+                hasRealContentLength = false
             )
         }
         kickQueue()
@@ -138,18 +145,43 @@ class DownloadQueueManager(
             msg.contains("forbidden", ignoreCase = true)
     }
 
+    private fun isYouTubeUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("youtube.com/") ||
+            lower.contains("youtu.be/") ||
+            lower.contains("m.youtube.com/") ||
+            lower.contains("googlevideo.com")
+    }
+
     private suspend fun runDownloadTask(task: DownloadTask) {
         updateTask(task.id) {
-            it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null)
+            it.copy(
+                status = DownloadStatus.DOWNLOADING,
+                progress = 0f,
+                bytesDownloaded = 0L,
+                totalBytes = 0L,
+                speedBytesPerSec = 0L,
+                errorMessage = null,
+                isPreparing = true,
+                hasRealContentLength = false
+            )
         }
         try {
-            // Always fetch a fresh stream URL right before starting download to avoid expired tokens
-            // and automatically route through a backend proxy if configured in Settings.
+            // Never attempt direct device downloads from YouTube without a connected backend proxy.
+            if (isYouTubeUrl(task.metadata.canonicalUrl) && !task.metadata.isProxiedByBackend) {
+                throw IllegalStateException(
+                    "Connect your yt-dlp backend server (e.g. http://localhost:8000) in Backend Proxy Settings before downloading YouTube videos."
+                )
+            }
+
+            // Refresh metadata once before starting non-direct, non-proxied downloads to avoid expired URLs.
+            // No automatic retry loops if a 403/CORS error occurs.
             val canRefresh = freshMetadataRefresher != null &&
                 !task.metadata.isDemo &&
                 !task.metadata.isDirectMedia &&
-                !task.metadata.isImagePost
-            var activeMeta = if (canRefresh) {
+                !task.metadata.isImagePost &&
+                !task.metadata.isProxiedByBackend
+            val activeMeta = if (canRefresh) {
                 runCatching {
                     freshMetadataRefresher?.invoke(task.metadata, task.format, emptySet())
                 }.getOrNull() ?: task.metadata
@@ -157,52 +189,13 @@ class DownloadQueueManager(
                 task.metadata
             }
 
-            val triedClients = mutableSetOf<String>()
-            var savedEntity: SavedReelEntity? = null
-            var lastError: Exception? = null
-
-            for (attempt in 0..2) {
-                val activeTask = task.copy(metadata = activeMeta)
-                try {
-                    savedEntity = executeSingleAttempt(activeTask)
-                    break
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    lastError = e
-                    val isDirectGoogleVideo = !activeMeta.isProxiedByBackend &&
-                        (activeMeta.mediaUrlFor(task.format)?.contains("googlevideo.com", ignoreCase = true) == true ||
-                            e.message.orEmpty().contains("YouTube", ignoreCase = true))
-
-                    if (isHttp403Error(e) && isDirectGoogleVideo) {
-                        activeMeta.sourceClientName?.let { triedClients.add(it) }
-                        val rotatedMeta = if (attempt < 2 && freshMetadataRefresher != null) {
-                            runCatching {
-                                freshMetadataRefresher?.invoke(activeMeta, task.format, triedClients.toSet())
-                            }.getOrNull()
-                        } else null
-
-                        val rotatedUrl = rotatedMeta?.mediaUrlFor(task.format)
-                        val changedClientOrProxy = rotatedMeta != null && (
-                            rotatedMeta.isProxiedByBackend ||
-                                rotatedMeta.sourceClientName !in triedClients ||
-                                rotatedUrl != activeMeta.mediaUrlFor(task.format)
-                            )
-                        if (changedClientOrProxy && rotatedMeta != null) {
-                            activeMeta = rotatedMeta
-                            continue
-                        }
-
-                        throw IllegalStateException(
-                            "YouTube blocked direct download (HTTP 403). Connect a yt-dlp or Cobalt backend proxy in Settings to stream videos from the same IP."
-                        )
-                    }
-                    throw e
-                }
+            if (isYouTubeUrl(activeMeta.canonicalUrl) && !activeMeta.isProxiedByBackend) {
+                throw IllegalStateException(
+                    "Connect your yt-dlp backend server (e.g. http://localhost:8000) in Backend Proxy Settings before downloading YouTube videos."
+                )
             }
 
-            val finalEntity = savedEntity
-                ?: throw (lastError ?: IllegalStateException("Download failed. Tap Retry."))
+            val finalEntity = executeSingleAttempt(task.copy(metadata = activeMeta))
 
             val insertedId = repository.saveReel(finalEntity)
             val savedToGallery = !finalEntity.galleryUri.isNullOrBlank()
@@ -213,6 +206,8 @@ class DownloadQueueManager(
                     bytesDownloaded = finalEntity.fileSizeBytes,
                     totalBytes = finalEntity.fileSizeBytes,
                     speedBytesPerSec = 0L,
+                    isPreparing = false,
+                    hasRealContentLength = true,
                     savedReelId = insertedId,
                     savedToGallery = savedToGallery
                 )
@@ -230,15 +225,27 @@ class DownloadQueueManager(
             }
             updateTask(task.id) {
                 if (it.status == DownloadStatus.DOWNLOADING) {
-                    it.copy(status = DownloadStatus.CANCELLED, speedBytesPerSec = 0L)
+                    it.copy(
+                        status = DownloadStatus.CANCELLED,
+                        speedBytesPerSec = 0L,
+                        isPreparing = false
+                    )
                 } else it
             }
         } catch (e: Exception) {
+            val friendlyMessage = if (isHttp403Error(e)) {
+                "Access denied (HTTP 403). Make sure your yt-dlp backend server is running and connected in Backend Proxy Settings."
+            } else {
+                e.localizedMessage ?: "Download failed. Please check your connection or Backend Proxy Settings."
+            }
             updateTask(task.id) {
                 it.copy(
                     status = DownloadStatus.FAILED,
+                    progress = 0f,
                     speedBytesPerSec = 0L,
-                    errorMessage = e.localizedMessage ?: "Download failed. Tap Retry."
+                    isPreparing = false,
+                    hasRealContentLength = false,
+                    errorMessage = friendlyMessage
                 )
             }
         }
@@ -247,12 +254,11 @@ class DownloadQueueManager(
     private suspend fun executeSingleAttempt(task: DownloadTask): SavedReelEntity {
         val streamUrl = task.metadata.mediaUrlFor(task.format)
         if (streamUrl.isNullOrBlank()) {
-            // Never generate fake/simulated downloads for missing streams!
             throw IllegalStateException(
                 if (task.metadata.isDemo) {
-                    "Demo sample items have no real video stream. Paste a real video link or open it in the Browser Extractor."
+                    "Demo sample items have no real video stream. Paste a real video link to download."
                 } else {
-                    "No direct playable video stream URL found for this link. Connect a yt-dlp / Cobalt backend proxy in Settings or open the Browser Extractor."
+                    "No playable download URL found. Connect your yt-dlp backend server in Backend Proxy Settings."
                 }
             )
         }
@@ -262,42 +268,27 @@ class DownloadQueueManager(
             throw IllegalStateException("Unsupported video URL scheme.")
         }
 
-        val isGoogleVideoStream = streamUrl.contains("googlevideo.com", ignoreCase = true)
+        if (streamUrl.contains("googlevideo.com", ignoreCase = true) && !task.metadata.isProxiedByBackend) {
+            throw IllegalStateException(
+                "Connect your yt-dlp backend server (e.g. http://localhost:8000) in Backend Proxy Settings before downloading YouTube videos."
+            )
+        }
+
         return when {
             task.metadata.isProxiedByBackend -> {
-                // Backend proxy handles same-IP fetching and server-side audio+video merging cleanly.
-                runRealHttpDownloadWithRetry(task, streamUrl)
-            }
-            task.metadata.needsAdaptiveMux(task.format) -> {
-                try {
-                    runAdaptiveMuxedDownload(task)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (muxErr: Exception) {
-                    if (isHttp403Error(muxErr)) throw muxErr
-                    val fallbackUrl = task.metadata.progressiveVideoUrl
-                    if (!fallbackUrl.isNullOrBlank()) {
-                        runRealHttpDownloadWithRetry(task, fallbackUrl)
-                    } else {
-                        throw IllegalStateException(
-                            muxErr.message ?: "Failed to merge YouTube video and audio streams."
-                        )
-                    }
-                }
-            }
-            isGoogleVideoStream -> {
-                // Use OkHttp directly for googlevideo.com so client-matched User-Agent & chunked Range work
-                runRealHttpDownloadWithRetry(task, streamUrl)
+                // Single clean stream directly from the user's backend proxy (no retries, real Content-Length)
+                runRealHttpDownload(task, streamUrl)
             }
             else -> {
-                // Primary real pipeline: Android DownloadManager (notification + Downloads/AllInOneDownload + MediaStore Gallery copy).
-                // Fallback real pipeline: OkHttp direct streaming + GallerySaver (if DownloadManager rejects the CDN or throws).
+                // Primary real pipeline for direct/Instagram links: Android DownloadManager.
+                // Single OkHttp fallback only if DownloadManager throws locally before starting (not on 403).
                 try {
                     runSystemDownloadManager(task, streamUrl)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
-                    runRealHttpDownloadWithRetry(task, streamUrl)
+                } catch (e: Exception) {
+                    if (isHttp403Error(e)) throw e
+                    runRealHttpDownload(task, streamUrl)
                 }
             }
         }
@@ -332,9 +323,10 @@ class DownloadQueueManager(
                 val speed = if (info.bytesDownloaded > lastBytes) {
                     ((info.bytesDownloaded - lastBytes) * 1000L) / elapsed
                 } else 0L
-                val total = if (info.totalBytes > 0L) info.totalBytes else task.metadata.estimatedSizeBytes(task.format)
-                val progress = if (total > 0L) {
-                    (info.bytesDownloaded.toFloat() / total.toFloat()).coerceIn(0f, 0.99f)
+                val hasRealTotal = info.totalBytes > 0L
+                val total = if (hasRealTotal) info.totalBytes else 0L
+                val progress = if (hasRealTotal) {
+                    (info.bytesDownloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
                 } else 0f
 
                 when (info.status) {
@@ -393,8 +385,10 @@ class DownloadQueueManager(
                             it.copy(
                                 progress = progress,
                                 bytesDownloaded = info.bytesDownloaded,
-                                totalBytes = total.coerceAtLeast(info.bytesDownloaded),
-                                speedBytesPerSec = speed
+                                totalBytes = if (hasRealTotal) total else 0L,
+                                speedBytesPerSec = speed,
+                                isPreparing = info.bytesDownloaded <= 0L,
+                                hasRealContentLength = hasRealTotal
                             )
                         }
                         if (elapsed >= 350L) {
@@ -411,23 +405,11 @@ class DownloadQueueManager(
         }
     }
 
+    // No automatic retry loops — a failed download stops cleanly with a clear error message.
     private suspend fun runRealHttpDownloadWithRetry(
         task: DownloadTask,
         streamUrl: String
-    ): SavedReelEntity {
-        var lastError: Exception? = null
-        repeat(2) { attempt ->
-            try {
-                return runRealHttpDownload(task, streamUrl)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: IOException) {
-                lastError = e
-                if (attempt == 0) delay(500L)
-            }
-        }
-        throw lastError ?: IllegalStateException("Download failed after retry.")
-    }
+    ): SavedReelEntity = runRealHttpDownload(task, streamUrl)
 
     private suspend fun runAdaptiveMuxedDownload(task: DownloadTask): SavedReelEntity =
         withContext(Dispatchers.IO) {
@@ -565,18 +547,7 @@ class DownloadQueueManager(
         progressStart: Float,
         progressEnd: Float,
         label: String
-    ): Long {
-        return try {
-            streamUrlToFile(task, streamUrl, targetFile, progressStart, progressEnd, label)
-        } catch (firstErr: Exception) {
-            // For googlevideo.com throttling or HTTP 403 on unbounded GET, retry in 4 MB Range chunks
-            if (streamUrl.contains("googlevideo.com", ignoreCase = true)) {
-                streamGoogleVideoInChunks(task, streamUrl, targetFile, progressStart, progressEnd, label, firstErr)
-            } else {
-                throw firstErr
-            }
-        }
-    }
+    ): Long = streamUrlToFile(task, streamUrl, targetFile, progressStart, progressEnd, label)
 
     private fun streamGoogleVideoInChunks(
         task: DownloadTask,
@@ -658,19 +629,22 @@ class DownloadQueueManager(
 
         httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IllegalStateException("Media server returned HTTP ${response.code} for $label stream.")
+                throw IllegalStateException("Server returned HTTP ${response.code} for $label stream.")
             }
             val body = response.body ?: throw IllegalStateException("Empty response body from $label server.")
             val contentType = body.contentType()?.toString().orEmpty()
             if (contentType.contains("text/html", ignoreCase = true)) {
                 throw IllegalStateException("Server returned a web page instead of a $label file.")
             }
-            val contentLength = body.contentLength().takeIf { it > 0L }
-                ?: task.metadata.estimatedSizeBytes(task.format)
+            // Only use real Content-Length from HTTP response headers — NEVER fake progress using estimates.
+            val realContentLength = response.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0L }
+                ?: body.contentLength().takeIf { it > 0L }
+            val hasRealLength = realContentLength != null
 
             var downloaded = 0L
             var windowBytes = 0L
             var lastTick = System.currentTimeMillis()
+            var reportedFirstBytes = false
 
             body.byteStream().use { input ->
                 BufferedOutputStream(FileOutputStream(targetFile), 64 * 1024).use { output ->
@@ -684,16 +658,21 @@ class DownloadQueueManager(
 
                         val now = System.currentTimeMillis()
                         val elapsed = now - lastTick
-                        if (elapsed >= 150L) {
-                            val speed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
-                            val frac = (downloaded.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
-                            val scaled = progressStart + (progressEnd - progressStart) * frac
+                        if (!reportedFirstBytes || elapsed >= 150L) {
+                            reportedFirstBytes = true
+                            val speed = if (elapsed > 0L) (windowBytes * 1000L) / elapsed else 0L
+                            val progress = if (realContentLength != null && realContentLength > 0L) {
+                                val frac = (downloaded.toFloat() / realContentLength.toFloat()).coerceIn(0f, 1f)
+                                (progressStart + (progressEnd - progressStart) * frac).coerceIn(0f, 1f)
+                            } else 0f
                             updateTask(task.id) {
                                 it.copy(
-                                    progress = scaled.coerceIn(0f, 0.98f),
+                                    progress = progress,
                                     bytesDownloaded = downloaded,
-                                    totalBytes = contentLength.coerceAtLeast(downloaded),
-                                    speedBytesPerSec = speed
+                                    totalBytes = realContentLength ?: 0L,
+                                    speedBytesPerSec = speed,
+                                    isPreparing = false,
+                                    hasRealContentLength = hasRealLength
                                 )
                             }
                             windowBytes = 0L

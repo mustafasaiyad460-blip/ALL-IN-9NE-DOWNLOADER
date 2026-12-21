@@ -288,6 +288,8 @@ data class DownloadTask(
     val errorMessage: String? = null,
     val savedReelId: Long? = null,
     val savedToGallery: Boolean = false,
+    val isPreparing: Boolean = true,
+    val hasRealContentLength: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 )
 

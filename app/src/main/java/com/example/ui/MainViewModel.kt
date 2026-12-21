@@ -214,11 +214,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_fetchState.value is MediaFetchState.Error) {
             _fetchState.value = MediaFetchState.Idle
         }
-        // If user pasted a complete Instagram Reel/Post/Story or direct media link into the box,
-        // automatically start extracting & downloading without needing extra taps!
+        // Do not auto-download YouTube links when no backend proxy is configured.
+        val isYouTube = check?.contentKind == "youtube_video" || check?.contentKind == "youtube_short"
         val pastedFullUrl = (newText.length - previous.length) >= 12
         if (pastedFullUrl && settings.value.autoDownloadOnPaste && check != null && check.isValid && !check.isWebPage) {
-            fetchPreview(newText)
+            if (!isYouTube || settings.value.backendBaseUrl.isNotBlank()) {
+                fetchPreview(newText)
+            }
         }
     }
 
@@ -430,6 +432,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestDownload(metadata: ReelMetadata, format: DownloadFormat = _selectedFormat.value) {
+        val isYouTube = metadata.canonicalUrl.contains("youtube.com", ignoreCase = true) ||
+            metadata.canonicalUrl.contains("youtu.be", ignoreCase = true)
+        if (isYouTube && !metadata.isProxiedByBackend && settings.value.backendBaseUrl.isBlank()) {
+            _fetchState.value = MediaFetchState.Error(
+                title = "Backend Server Required",
+                message = "Connect your yt-dlp backend server (e.g. http://localhost:8000) in Backend Proxy Settings before downloading YouTube videos.",
+                canUseDemo = false,
+                canOpenWebExtractor = false,
+                targetUrl = metadata.canonicalUrl
+            )
+            emitMessage("Connect a backend server in Backend Proxy Settings first.")
+            return
+        }
         val available = metadata.availableFormats()
         val effectiveFormat = when {
             metadata.isImagePost -> DownloadFormat.IMAGE_JPG

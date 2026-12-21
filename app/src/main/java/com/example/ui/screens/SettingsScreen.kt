@@ -339,7 +339,7 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Backend Proxy (yt-dlp / Cobalt)",
+                            text = "Backend Proxy Settings",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -347,7 +347,7 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Connect a yt-dlp streaming proxy (/api/fetch-reel + /api/stream) or Cobalt server to avoid YouTube HTTP 403 errors and merge 480p/720p/1080p MP4 server-side. Leave blank for direct built-in extraction.",
+                        text = "Connect your yt-dlp backend server to fetch video info and stream downloads without HTTP 403 or CORS errors.\n• Health check: GET /health\n• Info: GET /info?url=<video_url>\n• Stream: GET /download?url=<video_url>&quality=<q>&type=<mp4|mp3>",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -365,8 +365,8 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = backendUrlDraft,
                         onValueChange = { backendUrlDraft = it },
-                        label = { Text("yt-dlp Proxy or Cobalt API URL") },
-                        placeholder = { Text("https://your-server.example.com") },
+                        label = { Text("Backend URL") },
+                        placeholder = { Text("http://localhost:8000") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -379,28 +379,18 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .testTag("backend_url_input_field")
                     )
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (backendUrlDraft.isNotBlank() || settings.backendBaseUrl.isNotBlank()) {
-                            TextButton(
-                                onClick = {
-                                    backendUrlDraft = ""
-                                    onSaveBackendUrl("")
-                                },
-                                modifier = Modifier.testTag("clear_backend_url_button")
-                            ) {
-                                Text("Clear", color = MaterialTheme.colorScheme.error)
-                            }
-                        }
                         OutlinedButton(
                             onClick = { onTestBackendUrl(backendUrlDraft.ifBlank { settings.backendBaseUrl }) },
                             enabled = !isTestingBackend && (backendUrlDraft.isNotBlank() || settings.backendBaseUrl.isNotBlank()),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
+                                .weight(1f)
                                 .height(48.dp)
                                 .testTag("test_backend_url_button")
                         ) {
@@ -411,11 +401,12 @@ fun SettingsScreen(
                                 )
                                 Spacer(Modifier.width(6.dp))
                             }
-                            Text("Test")
+                            Text("Test Connection", maxLines = 1)
                         }
-                        OutlinedButton(
+                        Button(
                             onClick = { onSaveBackendUrl(backendUrlDraft) },
                             shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandMagenta),
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("save_backend_url_button")
@@ -423,10 +414,26 @@ fun SettingsScreen(
                             Text("Save")
                         }
                     }
+                    if (backendUrlDraft.isNotBlank() || settings.backendBaseUrl.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    backendUrlDraft = ""
+                                    onSaveBackendUrl("")
+                                },
+                                modifier = Modifier.testTag("clear_backend_url_button")
+                            ) {
+                                Text("Clear Backend URL", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
 
                     if (backendTestResult != null) {
                         val (ok, message) = backendTestResult
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(6.dp))
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -446,11 +453,18 @@ fun SettingsScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (ok) extended.success else MaterialTheme.colorScheme.onErrorContainer
-                            )
+                            Column {
+                                Text(
+                                    text = if (ok) "Connected" else "Offline",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = if (ok) extended.success else MaterialTheme.colorScheme.error
+                                )
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (ok) extended.success else MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
                         }
                     }
                 }

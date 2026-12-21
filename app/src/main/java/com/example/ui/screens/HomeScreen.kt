@@ -559,6 +559,17 @@ fun HomeScreen(
                                 testTag = "error_open_web_extractor_button"
                             )
                             Spacer(Modifier.height(6.dp))
+                        } else if (fetchState.message.contains("backend", ignoreCase = true) ||
+                            fetchState.title.contains("backend", ignoreCase = true)
+                        ) {
+                            GradientActionButton(
+                                text = "Open Backend Proxy Settings",
+                                brush = ReelHorizontalBrush,
+                                onClick = onOpenBackendSettings,
+                                modifier = Modifier.fillMaxWidth(),
+                                testTag = "error_open_backend_settings_button"
+                            )
+                            Spacer(Modifier.height(6.dp))
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(
@@ -577,7 +588,7 @@ fun HomeScreen(
                                 onClick = onOpenBackendSettings,
                                 modifier = Modifier.testTag("open_backend_settings_button")
                             ) {
-                                Text("Extractor API Settings")
+                                Text("Backend Proxy Settings")
                             }
                         }
                     }
@@ -933,12 +944,15 @@ private fun DownloadQueueItemCard(
         DownloadStatus.FAILED -> MaterialTheme.colorScheme.error
         DownloadStatus.CANCELLED -> MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val statusLabel = when (task.status) {
-        DownloadStatus.DOWNLOADING -> "${(task.progress * 100).toInt()}%"
-        DownloadStatus.QUEUED -> "Queued"
-        DownloadStatus.COMPLETED -> "Saved"
-        DownloadStatus.FAILED -> "Failed"
-        DownloadStatus.CANCELLED -> "Cancelled"
+    val statusLabel = when {
+        task.status == DownloadStatus.DOWNLOADING && (task.isPreparing || task.bytesDownloaded <= 0L) -> "…"
+        task.status == DownloadStatus.DOWNLOADING && task.hasRealContentLength ->
+            "${(task.progress * 100).toInt().coerceIn(0, 100)}%"
+        task.status == DownloadStatus.DOWNLOADING -> Formatters.formatBytes(task.bytesDownloaded)
+        task.status == DownloadStatus.QUEUED -> "Queued"
+        task.status == DownloadStatus.COMPLETED -> "Saved"
+        task.status == DownloadStatus.FAILED -> "Failed"
+        else -> "Cancelled"
     }
 
     Surface(
@@ -969,17 +983,21 @@ private fun DownloadQueueItemCard(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = when (task.status) {
-                            DownloadStatus.DOWNLOADING ->
+                        text = when {
+                            task.status == DownloadStatus.DOWNLOADING && (task.isPreparing || task.bytesDownloaded <= 0L) ->
+                                "${task.format.shortLabel} • Preparing download…"
+                            task.status == DownloadStatus.DOWNLOADING && task.hasRealContentLength ->
                                 "${task.format.shortLabel} • ${Formatters.formatSpeed(task.speedBytesPerSec)} • ${Formatters.formatBytes(task.bytesDownloaded)} / ${Formatters.formatBytes(task.totalBytes)}"
-                            DownloadStatus.FAILED -> task.errorMessage ?: "Download failed"
-                            DownloadStatus.COMPLETED ->
+                            task.status == DownloadStatus.DOWNLOADING ->
+                                "${task.format.shortLabel} • ${Formatters.formatSpeed(task.speedBytesPerSec)} • ${Formatters.formatBytes(task.bytesDownloaded)}"
+                            task.status == DownloadStatus.FAILED -> task.errorMessage ?: "Download failed"
+                            task.status == DownloadStatus.COMPLETED ->
                                 if (task.savedToGallery) {
                                     "${task.format.shortLabel} • Saved to Gallery!"
                                 } else {
                                     "${task.format.shortLabel} • ${Formatters.formatBytes(task.totalBytes)} • Tap to open"
                                 }
-                            else -> "${task.format.shortLabel} • ${Formatters.formatBytes(task.totalBytes)}"
+                            else -> "${task.format.shortLabel} • Waiting in queue"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = if (task.status == DownloadStatus.FAILED) {
@@ -987,7 +1005,7 @@ private fun DownloadQueueItemCard(
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
-                        maxLines = if (task.status == DownloadStatus.FAILED) 2 else 1,
+                        maxLines = if (task.status == DownloadStatus.FAILED) 4 else 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -1039,30 +1057,44 @@ private fun DownloadQueueItemCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (task.status == DownloadStatus.DOWNLOADING) {
-                        LinearProgressIndicator(
-                            progress = { task.progress.coerceIn(0f, 1f) },
-                            color = BrandMagenta,
-                            trackColor = MaterialTheme.colorScheme.outlineVariant,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(6.dp)
-                                .clip(RoundedCornerShape(50))
-                        )
-                    } else {
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp,
-                                    color = statusColor
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = "Waiting in queue…",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = statusColor
-                                )
+                    when {
+                        task.status == DownloadStatus.DOWNLOADING && task.hasRealContentLength && !task.isPreparing -> {
+                            LinearProgressIndicator(
+                                progress = { task.progress.coerceIn(0f, 1f) },
+                                color = BrandMagenta,
+                                trackColor = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                            )
+                        }
+                        task.status == DownloadStatus.DOWNLOADING && !task.isPreparing && task.bytesDownloaded > 0L -> {
+                            // Real streaming without Content-Length header — show indeterminate bar, never a fake %
+                            LinearProgressIndicator(
+                                color = BrandMagenta,
+                                trackColor = MaterialTheme.colorScheme.outlineVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(50))
+                            )
+                        }
+                        else -> {
+                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = statusColor
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = if (task.status == DownloadStatus.QUEUED) "Waiting in queue…" else "Preparing download…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = statusColor
+                                    )
+                                }
                             }
                         }
                     }
@@ -1076,7 +1108,9 @@ private fun DownloadQueueItemCard(
 
             if (task.status == DownloadStatus.FAILED &&
                 (task.errorMessage.orEmpty().contains("403", ignoreCase = true) ||
-                    task.errorMessage.orEmpty().contains("backend", ignoreCase = true))
+                    task.errorMessage.orEmpty().contains("backend", ignoreCase = true) ||
+                    task.errorMessage.orEmpty().contains("proxy", ignoreCase = true) ||
+                    task.errorMessage.orEmpty().contains("settings", ignoreCase = true))
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
