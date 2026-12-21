@@ -149,6 +149,8 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     val connectionState by viewModel.connectionState.collectAsStateWithLifecycle()
     val isVerifyingGateKey by viewModel.isVerifyingGateKey.collectAsStateWithLifecycle()
     val gateError by viewModel.gateError.collectAsStateWithLifecycle()
+    val isTestingBackend by viewModel.isTestingBackend.collectAsStateWithLifecycle()
+    val backendTestResult by viewModel.backendTestResult.collectAsStateWithLifecycle()
     val webExtractorUrl by viewModel.webExtractorUrl.collectAsStateWithLifecycle()
     val silentExtractUrl by viewModel.silentExtractUrl.collectAsStateWithLifecycle()
 
@@ -435,6 +437,9 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onSetAutoSaveToGallery = viewModel::setAutoSaveToGallery,
                                 onSetDemoMode = viewModel::setDemoModeEnabled,
                                 onSaveBackendUrl = viewModel::saveBackendBaseUrl,
+                                onTestBackendUrl = viewModel::testBackendConnection,
+                                isTestingBackend = isTestingBackend,
+                                backendTestResult = backendTestResult,
                                 onClearCache = viewModel::clearCache,
                                 onClearHistory = viewModel::clearAllHistory
                             )

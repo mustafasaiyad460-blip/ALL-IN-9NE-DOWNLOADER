@@ -34,7 +34,8 @@ class DownloadQueueManager(
     private val context: Context,
     private val repository: ReelRepository,
     private val scope: CoroutineScope,
-    private val onGallerySaved: (title: String, success: Boolean, message: String) -> Unit = { _, _, _ -> }
+    private val onGallerySaved: (title: String, success: Boolean, message: String) -> Unit = { _, _, _ -> },
+    private val freshMetadataRefresher: (suspend (ReelMetadata, DownloadFormat, Set<String>) -> ReelMetadata?)? = null
 ) {
     // High-throughput pooled OkHttp client used if system DownloadManager cannot handle a stream
     private val httpClient = OkHttpClient.Builder()
@@ -130,71 +131,87 @@ class DownloadQueueManager(
         }
     }
 
+    private fun isHttp403Error(error: Throwable): Boolean {
+        val msg = error.message.orEmpty()
+        return msg.contains("HTTP 403", ignoreCase = true) ||
+            msg.contains("returned 403", ignoreCase = true) ||
+            msg.contains("forbidden", ignoreCase = true)
+    }
+
     private suspend fun runDownloadTask(task: DownloadTask) {
         updateTask(task.id) {
             it.copy(status = DownloadStatus.DOWNLOADING, errorMessage = null)
         }
         try {
-            val streamUrl = task.metadata.mediaUrlFor(task.format)
-            if (streamUrl.isNullOrBlank()) {
-                // Never generate fake/simulated downloads for missing streams!
-                throw IllegalStateException(
-                    if (task.metadata.isDemo) {
-                        "Demo sample items have no real video stream. Paste a real video link or open it in the Browser Extractor."
-                    } else {
-                        "No direct playable video stream URL found for this link. Open the page in the Browser Extractor or connect an Extractor API in Settings."
-                    }
-                )
-            }
-            if (!streamUrl.startsWith("https://", ignoreCase = true) &&
-                !streamUrl.startsWith("http://", ignoreCase = true)
-            ) {
-                throw IllegalStateException("Unsupported video URL scheme.")
+            // Always fetch a fresh stream URL right before starting download to avoid expired tokens
+            // and automatically route through a backend proxy if configured in Settings.
+            val canRefresh = freshMetadataRefresher != null &&
+                !task.metadata.isDemo &&
+                !task.metadata.isDirectMedia &&
+                !task.metadata.isImagePost
+            var activeMeta = if (canRefresh) {
+                runCatching {
+                    freshMetadataRefresher?.invoke(task.metadata, task.format, emptySet())
+                }.getOrNull() ?: task.metadata
+            } else {
+                task.metadata
             }
 
-            val isGoogleVideoStream = streamUrl.contains("googlevideo.com", ignoreCase = true)
-            val savedEntity = when {
-                task.metadata.needsAdaptiveMux(task.format) -> {
-                    try {
-                        runAdaptiveMuxedDownload(task)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (muxErr: Exception) {
-                        val fallbackUrl = task.metadata.progressiveVideoUrl
-                        if (!fallbackUrl.isNullOrBlank()) {
-                            runRealHttpDownloadWithRetry(task, fallbackUrl)
-                        } else {
-                            throw IllegalStateException(
-                                muxErr.message ?: "Failed to merge YouTube video and audio streams."
+            val triedClients = mutableSetOf<String>()
+            var savedEntity: SavedReelEntity? = null
+            var lastError: Exception? = null
+
+            for (attempt in 0..2) {
+                val activeTask = task.copy(metadata = activeMeta)
+                try {
+                    savedEntity = executeSingleAttempt(activeTask)
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                    val isDirectGoogleVideo = !activeMeta.isProxiedByBackend &&
+                        (activeMeta.mediaUrlFor(task.format)?.contains("googlevideo.com", ignoreCase = true) == true ||
+                            e.message.orEmpty().contains("YouTube", ignoreCase = true))
+
+                    if (isHttp403Error(e) && isDirectGoogleVideo) {
+                        activeMeta.sourceClientName?.let { triedClients.add(it) }
+                        val rotatedMeta = if (attempt < 2 && freshMetadataRefresher != null) {
+                            runCatching {
+                                freshMetadataRefresher?.invoke(activeMeta, task.format, triedClients.toSet())
+                            }.getOrNull()
+                        } else null
+
+                        val rotatedUrl = rotatedMeta?.mediaUrlFor(task.format)
+                        val changedClientOrProxy = rotatedMeta != null && (
+                            rotatedMeta.isProxiedByBackend ||
+                                rotatedMeta.sourceClientName !in triedClients ||
+                                rotatedUrl != activeMeta.mediaUrlFor(task.format)
                             )
+                        if (changedClientOrProxy && rotatedMeta != null) {
+                            activeMeta = rotatedMeta
+                            continue
                         }
+
+                        throw IllegalStateException(
+                            "YouTube blocked direct download (HTTP 403). Connect a yt-dlp or Cobalt backend proxy in Settings to stream videos from the same IP."
+                        )
                     }
-                }
-                isGoogleVideoStream -> {
-                    // Use OkHttp directly for googlevideo.com so client-matched User-Agent & chunked Range work
-                    runRealHttpDownloadWithRetry(task, streamUrl)
-                }
-                else -> {
-                    // Primary real pipeline: Android DownloadManager (notification + Downloads/AllInOneDownload + MediaStore Gallery copy).
-                    // Fallback real pipeline: OkHttp direct streaming + GallerySaver (if DownloadManager rejects the CDN or throws).
-                    try {
-                        runSystemDownloadManager(task, streamUrl)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        runRealHttpDownloadWithRetry(task, streamUrl)
-                    }
+                    throw e
                 }
             }
 
-            val insertedId = repository.saveReel(savedEntity)
-            val savedToGallery = !savedEntity.galleryUri.isNullOrBlank()
+            val finalEntity = savedEntity
+                ?: throw (lastError ?: IllegalStateException("Download failed. Tap Retry."))
+
+            val insertedId = repository.saveReel(finalEntity)
+            val savedToGallery = !finalEntity.galleryUri.isNullOrBlank()
             updateTask(task.id) {
                 it.copy(
                     status = DownloadStatus.COMPLETED,
                     progress = 1f,
-                    bytesDownloaded = savedEntity.fileSizeBytes,
-                    totalBytes = savedEntity.fileSizeBytes,
+                    bytesDownloaded = finalEntity.fileSizeBytes,
+                    totalBytes = finalEntity.fileSizeBytes,
                     speedBytesPerSec = 0L,
                     savedReelId = insertedId,
                     savedToGallery = savedToGallery
@@ -202,7 +219,7 @@ class DownloadQueueManager(
             }
             if (savedToGallery) {
                 onGallerySaved(
-                    savedEntity.title,
+                    finalEntity.title,
                     true,
                     "Saved to Downloads & Gallery (AllInOneDownload)"
                 )
@@ -223,6 +240,65 @@ class DownloadQueueManager(
                     speedBytesPerSec = 0L,
                     errorMessage = e.localizedMessage ?: "Download failed. Tap Retry."
                 )
+            }
+        }
+    }
+
+    private suspend fun executeSingleAttempt(task: DownloadTask): SavedReelEntity {
+        val streamUrl = task.metadata.mediaUrlFor(task.format)
+        if (streamUrl.isNullOrBlank()) {
+            // Never generate fake/simulated downloads for missing streams!
+            throw IllegalStateException(
+                if (task.metadata.isDemo) {
+                    "Demo sample items have no real video stream. Paste a real video link or open it in the Browser Extractor."
+                } else {
+                    "No direct playable video stream URL found for this link. Connect a yt-dlp / Cobalt backend proxy in Settings or open the Browser Extractor."
+                }
+            )
+        }
+        if (!streamUrl.startsWith("https://", ignoreCase = true) &&
+            !streamUrl.startsWith("http://", ignoreCase = true)
+        ) {
+            throw IllegalStateException("Unsupported video URL scheme.")
+        }
+
+        val isGoogleVideoStream = streamUrl.contains("googlevideo.com", ignoreCase = true)
+        return when {
+            task.metadata.isProxiedByBackend -> {
+                // Backend proxy handles same-IP fetching and server-side audio+video merging cleanly.
+                runRealHttpDownloadWithRetry(task, streamUrl)
+            }
+            task.metadata.needsAdaptiveMux(task.format) -> {
+                try {
+                    runAdaptiveMuxedDownload(task)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (muxErr: Exception) {
+                    if (isHttp403Error(muxErr)) throw muxErr
+                    val fallbackUrl = task.metadata.progressiveVideoUrl
+                    if (!fallbackUrl.isNullOrBlank()) {
+                        runRealHttpDownloadWithRetry(task, fallbackUrl)
+                    } else {
+                        throw IllegalStateException(
+                            muxErr.message ?: "Failed to merge YouTube video and audio streams."
+                        )
+                    }
+                }
+            }
+            isGoogleVideoStream -> {
+                // Use OkHttp directly for googlevideo.com so client-matched User-Agent & chunked Range work
+                runRealHttpDownloadWithRetry(task, streamUrl)
+            }
+            else -> {
+                // Primary real pipeline: Android DownloadManager (notification + Downloads/AllInOneDownload + MediaStore Gallery copy).
+                // Fallback real pipeline: OkHttp direct streaming + GallerySaver (if DownloadManager rejects the CDN or throws).
+                try {
+                    runSystemDownloadManager(task, streamUrl)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    runRealHttpDownloadWithRetry(task, streamUrl)
+                }
             }
         }
     }

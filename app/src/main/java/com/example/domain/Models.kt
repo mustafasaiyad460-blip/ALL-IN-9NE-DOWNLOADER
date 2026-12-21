@@ -213,7 +213,9 @@ data class ReelMetadata(
     val adaptiveVideoUrl1080p: String? = null,
     val adaptiveVideoUrl720p: String? = null,
     val adaptiveAudioUrlM4a: String? = null,
-    val qualityOptions: List<VideoQualityOption> = emptyList()
+    val qualityOptions: List<VideoQualityOption> = emptyList(),
+    val isProxiedByBackend: Boolean = false,
+    val sourceClientName: String? = null
 ) {
     fun optionFor(format: DownloadFormat): VideoQualityOption? =
         qualityOptions.firstOrNull { it.format == format }

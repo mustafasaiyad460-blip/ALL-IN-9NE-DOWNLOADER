@@ -287,4 +287,80 @@ class ExampleRobolectricTest {
     val shortMeta = (shortRes as MediaFetchState.Success).metadata
     assertTrue(shortMeta.optionFor(com.example.domain.DownloadFormat.HD_1080) != null)
   }
+
+  @Test
+  fun `resolves relative backend proxy URLs and custom headers`() {
+    val fetcher = MediaFetcherRepository()
+    val proxyJson = """
+      {
+        "title": "Proxied Video",
+        "creatorHandle": "proxy_creator",
+        "proxyUrl": "/api/stream?id=abc123&quality=720",
+        "headers": {
+          "User-Agent": "CustomProxyAgent/1.0",
+          "Referer": "https://www.youtube.com/"
+        }
+      }
+    """.trimIndent()
+    val res = fetcher.parseExtractorJson(
+      bodyString = proxyJson,
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      shortcode = "u-KZg2Wx1jQ",
+      backendEndpoint = "https://my-proxy.example.com/api/fetch-reel"
+    )
+    assertTrue(res is MediaFetchState.Success)
+    val meta = (res as MediaFetchState.Success).metadata
+    assertTrue(meta.isProxiedByBackend)
+    assertEquals(
+      "https://my-proxy.example.com/api/stream?id=abc123&quality=720",
+      meta.videoUrl1080p
+    )
+    assertEquals(
+      "https://my-proxy.example.com/api/stream?id=abc123&quality=720",
+      meta.videoUrl720p
+    )
+    assertEquals("CustomProxyAgent/1.0", meta.downloadUserAgent)
+    assertEquals("https://www.youtube.com/", meta.refererUrl)
+
+    val cobaltTunnel = """{"status":"tunnel","url":"/tunnel?id=xyz","filename":"video.mp4"}"""
+    val cobaltRes = fetcher.parseExtractorJson(
+      bodyString = cobaltTunnel,
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      shortcode = "u-KZg2Wx1jQ",
+      backendEndpoint = "https://cobalt.example.com/"
+    )
+    assertTrue(cobaltRes is MediaFetchState.Success)
+    val cobaltMeta = (cobaltRes as MediaFetchState.Success).metadata
+    assertTrue(cobaltMeta.isProxiedByBackend)
+    assertEquals("https://cobalt.example.com/tunnel?id=xyz", cobaltMeta.videoUrl1080p)
+  }
+
+  @Test
+  fun `preserves YouTube sourceClientName for HTTP 403 client rotation`() {
+    val extractor = com.example.data.media.YouTubeInnerTubeExtractor(okhttp3.OkHttpClient())
+    val playerJson = """
+      {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "Client Test", "author": "Creator", "lengthSeconds": "40"},
+        "streamingData": {
+          "formats": [
+            {"width": 640, "height": 360, "mimeType": "video/mp4; codecs=\"avc1\"", "url": "https://cdn.example/360.mp4", "contentLength": "2000000"}
+          ]
+        }
+      }
+    """.trimIndent()
+    val res = extractor.parsePlayerResponse(
+      playerJson = playerJson,
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      videoId = "u-KZg2Wx1jQ",
+      isShort = false,
+      clientUserAgent = "com.google.android.apps.youtube.vr.oculus/1.56",
+      sourceClientName = "ANDROID_VR"
+    )
+    assertTrue(res is MediaFetchState.Success)
+    assertEquals("ANDROID_VR", (res as MediaFetchState.Success).metadata.sourceClientName)
+  }
 }

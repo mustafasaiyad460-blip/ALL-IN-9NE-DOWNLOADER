@@ -64,6 +64,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         scope = viewModelScope,
         onGallerySaved = { title, success, message ->
             emitMessage(if (success) "\"$title\" saved directly to Gallery!" else message)
+        },
+        freshMetadataRefresher = { metadata, format, excludedClients ->
+            val res = mediaFetcher.fetchReel(
+                rawUrl = metadata.canonicalUrl,
+                demoModeEnabled = false,
+                backendBaseUrl = settings.value.backendBaseUrl,
+                preferredFormat = format,
+                excludeYouTubeClients = excludedClients
+            )
+            (res as? MediaFetchState.Success)?.metadata
         }
     )
 
@@ -158,6 +168,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _gateError = MutableStateFlow<String?>(null)
     val gateError: StateFlow<String?> = _gateError.asStateFlow()
+
+    private val _isTestingBackend = MutableStateFlow(false)
+    val isTestingBackend: StateFlow<Boolean> = _isTestingBackend.asStateFlow()
+
+    private val _backendTestResult = MutableStateFlow<Pair<Boolean, String>?>(null)
+    val backendTestResult: StateFlow<Pair<Boolean, String>?> = _backendTestResult.asStateFlow()
 
     private var hasAppliedInitialQuality = false
     private var lastAutoPastedClip = ""
@@ -294,7 +310,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val result = mediaFetcher.fetchReel(
                 rawUrl = target,
                 demoModeEnabled = currentSettings.demoModeEnabled,
-                backendBaseUrl = currentSettings.backendBaseUrl
+                backendBaseUrl = currentSettings.backendBaseUrl,
+                preferredFormat = _selectedFormat.value
             )
             when {
                 result is MediaFetchState.Success -> {
@@ -766,7 +783,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveBackendBaseUrl(url: String) {
         viewModelScope.launch {
             settingsStore.setBackendBaseUrl(url)
-            emitMessage("Backend endpoint saved")
+            _backendTestResult.value = null
+            emitMessage(
+                if (url.isBlank()) "Backend proxy cleared (using built-in extractor)"
+                else "Backend proxy endpoint saved"
+            )
+        }
+    }
+
+    fun testBackendConnection(rawUrl: String) {
+        viewModelScope.launch {
+            _isTestingBackend.value = true
+            _backendTestResult.value = null
+            val result = mediaFetcher.testBackendConnection(rawUrl)
+            _backendTestResult.value = result
+            _isTestingBackend.value = false
+            emitMessage(result.second)
         }
     }
 

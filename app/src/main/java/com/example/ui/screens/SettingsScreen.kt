@@ -90,6 +90,9 @@ fun SettingsScreen(
     onSetAutoSaveToGallery: (Boolean) -> Unit,
     onSetDemoMode: (Boolean) -> Unit,
     onSaveBackendUrl: (String) -> Unit,
+    onTestBackendUrl: (String) -> Unit = {},
+    isTestingBackend: Boolean = false,
+    backendTestResult: Pair<Boolean, String>? = null,
     onClearCache: () -> Unit,
     onClearHistory: () -> Unit,
     modifier: Modifier = Modifier
@@ -336,7 +339,7 @@ fun SettingsScreen(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Video Extractor API (Cobalt / yt-dlp)",
+                            text = "Backend Proxy (yt-dlp / Cobalt)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -344,7 +347,7 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Optional — leave BLANK to use the built-in automatic extractor. Only enter a real Cobalt or yt-dlp JSON API endpoint (do NOT paste instagram.com or a normal website URL).",
+                        text = "Connect a yt-dlp streaming proxy (/api/fetch-reel + /api/stream) or Cobalt server to avoid YouTube HTTP 403 errors and merge 480p/720p/1080p MP4 server-side. Leave blank for direct built-in extraction.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -362,8 +365,8 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = backendUrlDraft,
                         onValueChange = { backendUrlDraft = it },
-                        label = { Text("Cobalt or yt-dlp JSON API URL (Optional)") },
-                        placeholder = { Text("Leave blank or enter JSON API URL") },
+                        label = { Text("yt-dlp Proxy or Cobalt API URL") },
+                        placeholder = { Text("https://your-server.example.com") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -379,7 +382,8 @@ fun SettingsScreen(
                     Spacer(Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (backendUrlDraft.isNotBlank() || settings.backendBaseUrl.isNotBlank()) {
                             TextButton(
@@ -393,13 +397,60 @@ fun SettingsScreen(
                             }
                         }
                         OutlinedButton(
+                            onClick = { onTestBackendUrl(backendUrlDraft.ifBlank { settings.backendBaseUrl }) },
+                            enabled = !isTestingBackend && (backendUrlDraft.isNotBlank() || settings.backendBaseUrl.isNotBlank()),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("test_backend_url_button")
+                        ) {
+                            if (isTestingBackend) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text("Test")
+                        }
+                        OutlinedButton(
                             onClick = { onSaveBackendUrl(backendUrlDraft) },
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
                                 .height(48.dp)
                                 .testTag("save_backend_url_button")
                         ) {
-                            Text("Save Endpoint")
+                            Text("Save")
+                        }
+                    }
+
+                    if (backendTestResult != null) {
+                        val (ok, message) = backendTestResult
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (ok) extended.successContainer
+                                    else MaterialTheme.colorScheme.errorContainer
+                                )
+                                .padding(10.dp)
+                                .testTag("backend_test_status_banner")
+                        ) {
+                            Icon(
+                                imageVector = if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = if (ok) extended.success else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (ok) extended.success else MaterialTheme.colorScheme.onErrorContainer
+                            )
                         }
                     }
                 }

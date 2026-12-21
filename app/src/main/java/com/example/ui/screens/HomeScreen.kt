@@ -627,7 +627,8 @@ fun HomeScreen(
                     onCancel = { onCancelTask(task.id) },
                     onRetry = { onRetryTask(task.id) },
                     onRemove = { onRemoveTask(task.id) },
-                    onOpenLibrary = onOpenDownloads
+                    onOpenLibrary = onOpenDownloads,
+                    onOpenBackendSettings = onOpenBackendSettings
                 )
             }
         }
@@ -838,8 +839,12 @@ private fun MediaPreviewCard(
                         rowFormats.forEach { format ->
                             val isSelected = effectiveSelected == format
                             val option = metadata.optionFor(format)
-                            val subLabel = Formatters.formatBytes(metadata.estimatedSizeBytes(format)) +
-                                if (option?.containerExt.equals("webm", true)) " • WebM" else ""
+                            val sizeText = Formatters.formatBytes(metadata.estimatedSizeBytes(format))
+                            val subLabel = if (option?.containerExt.equals("webm", true)) {
+                                "${sizeText.substringBefore(".").substringBefore(" ")}MB WebM"
+                            } else {
+                                sizeText
+                            }
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = if (isSelected) {
@@ -917,7 +922,8 @@ private fun DownloadQueueItemCard(
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit,
-    onOpenLibrary: () -> Unit
+    onOpenLibrary: () -> Unit,
+    onOpenBackendSettings: () -> Unit = {}
 ) {
     val extended = AppTheme.extended
     val statusColor = when (task.status) {
@@ -1065,6 +1071,23 @@ private fun DownloadQueueItemCard(
                         style = MaterialTheme.typography.labelMedium,
                         color = statusColor
                     )
+                }
+            }
+
+            if (task.status == DownloadStatus.FAILED &&
+                (task.errorMessage.orEmpty().contains("403", ignoreCase = true) ||
+                    task.errorMessage.orEmpty().contains("backend", ignoreCase = true))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(
+                        onClick = onOpenBackendSettings,
+                        modifier = Modifier.testTag("queue_open_settings_button")
+                    ) {
+                        Text("Open Backend Proxy Settings")
+                    }
                 }
             }
         }

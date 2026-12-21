@@ -88,7 +88,8 @@ class YouTubeInnerTubeExtractor(
         canonicalUrl: String,
         originalUrl: String,
         videoId: String,
-        isShort: Boolean
+        isShort: Boolean,
+        excludeClientNames: Set<String> = emptySet()
     ): MediaFetchState {
         // Grab reliable title/author/thumb from public oEmbed first
         val oembed = fetchOEmbed(canonicalUrl, videoId)
@@ -100,8 +101,9 @@ class YouTubeInnerTubeExtractor(
         var lastNetworkError: String? = null
         var lastPlayabilityReason: String? = null
 
-        // Layer 1: InnerTube /youtubei/v1/player across client profiles
+        // Layer 1: InnerTube /youtubei/v1/player across client profiles (android_vr/android/ios/tv)
         for (profile in clientProfiles) {
+            if (profile.name in excludeClientNames) continue
             try {
                 val bodyJson = buildClientPayload(profile, videoId)
                 val request = Request.Builder()
@@ -127,6 +129,7 @@ class YouTubeInnerTubeExtractor(
                         videoId = videoId,
                         isShort = isShort,
                         clientUserAgent = profile.userAgent,
+                        sourceClientName = profile.name,
                         fallbackTitle = oembed.title,
                         fallbackAuthor = oembed.author,
                         fallbackThumb = oembed.thumbnail
@@ -393,6 +396,7 @@ class YouTubeInnerTubeExtractor(
         videoId: String,
         isShort: Boolean,
         clientUserAgent: String? = null,
+        sourceClientName: String? = null,
         fallbackTitle: String? = null,
         fallbackAuthor: String? = null,
         fallbackThumb: String? = null
@@ -680,7 +684,8 @@ class YouTubeInnerTubeExtractor(
                 adaptiveVideoUrl1080p = adaptive1080Url,
                 adaptiveVideoUrl720p = adaptive720Url,
                 adaptiveAudioUrlM4a = bestAudioM4aUrl,
-                qualityOptions = orderedOptions
+                qualityOptions = orderedOptions,
+                sourceClientName = sourceClientName
             )
         )
     }

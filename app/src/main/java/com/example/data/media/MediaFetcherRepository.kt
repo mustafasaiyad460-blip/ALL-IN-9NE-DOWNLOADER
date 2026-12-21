@@ -100,13 +100,15 @@ class MediaFetcherRepository {
     suspend fun fetchReel(
         rawUrl: String,
         demoModeEnabled: Boolean,
-        backendBaseUrl: String
+        backendBaseUrl: String,
+        preferredFormat: com.example.domain.DownloadFormat = com.example.domain.DownloadFormat.HD_1080,
+        excludeYouTubeClients: Set<String> = emptySet()
     ): MediaFetchState = withContext(Dispatchers.IO) {
         val validation = InstagramUrlParser.validateAndClean(rawUrl)
         if (!validation.isValid) {
             return@withContext MediaFetchState.Error(
                 title = "Invalid Link",
-                message = validation.errorMessage ?: "Please paste a valid Instagram Reel, Post, Story, or direct .mp4 / .mp3 link.",
+                message = validation.errorMessage ?: "Please paste a valid Instagram Reel, Post, Story, YouTube Video/Short, or direct .mp4 / .mp3 link.",
                 canUseDemo = false
             )
         }
@@ -126,7 +128,7 @@ class MediaFetcherRepository {
             }
         }
 
-        // 2. Try configured Extractor API endpoint (safely ignoring HTML/misconfigured endpoints!)
+        // 2. Primary server proxy: configured Cobalt / yt-dlp JSON Extractor API (avoids HTTP 403 / CORS!)
         val endpoint = resolveFetchEndpoint(backendBaseUrl)
         var backendError: MediaFetchState.Error? = null
         if (!endpoint.isNullOrBlank()) {
@@ -134,7 +136,8 @@ class MediaFetcherRepository {
                 endpoint = endpoint,
                 canonicalUrl = validation.canonicalUrl,
                 originalUrl = rawUrl.trim(),
-                shortcode = validation.shortcode
+                shortcode = validation.shortcode,
+                preferredFormat = preferredFormat
             )
             if (backendResult is MediaFetchState.Success) {
                 return@withContext backendResult
@@ -144,7 +147,7 @@ class MediaFetcherRepository {
             }
         }
 
-        // 3. For non-Instagram public pages, hand off to silent/browser extractor.
+        // 3. For non-Instagram/YouTube public pages, hand off to silent/browser extractor.
         if (validation.isWebPage) {
             return@withContext backendError ?: MediaFetchState.Error(
                 title = "Extracting via In-App Engine",
@@ -155,30 +158,31 @@ class MediaFetcherRepository {
             )
         }
 
-        // 4. YouTube Videos & Shorts extraction (metadata via oEmbed + direct streams from player response)
+        // 4. YouTube Videos & Shorts extraction (metadata via oEmbed + client rotation fallback)
         if (validation.contentKind == "youtube_video" || validation.contentKind == "youtube_short") {
             val ytResult = fetchYouTubeDirect(
                 canonicalUrl = validation.canonicalUrl,
                 originalUrl = rawUrl.trim(),
                 videoId = validation.shortcode,
-                isShort = validation.contentKind == "youtube_short"
+                isShort = validation.contentKind == "youtube_short",
+                excludeClientNames = excludeYouTubeClients
             )
             if (ytResult is MediaFetchState.Success) {
                 return@withContext ytResult
             }
             return@withContext if (ytResult is MediaFetchState.Error) {
-                val note = if (backendError != null &&
-                    backendError.title.contains("Invalid Extractor", ignoreCase = true)
-                ) {
-                    "${ytResult.message}\n\nNote: Your Extractor API URL in Settings returned HTML instead of JSON, so it was skipped."
-                } else {
-                    ytResult.message
+                val note = when {
+                    backendError != null && backendError.title.contains("Invalid Extractor", ignoreCase = true) ->
+                        "${ytResult.message}\n\nNote: Your Extractor API URL in Settings returned HTML instead of JSON, so it was skipped."
+                    backendError != null ->
+                        "${backendError.message}\n\nDirect fallback: ${ytResult.message}"
+                    else -> ytResult.message
                 }
                 ytResult.copy(message = note, canOpenWebExtractor = true, targetUrl = validation.canonicalUrl)
             } else {
                 backendError ?: MediaFetchState.Error(
-                    title = "Could Not Extract YouTube Video",
-                    message = "YouTube requires a Cobalt / yt-dlp JSON API or Browser Extractor for this video.",
+                    title = "Backend Proxy Recommended",
+                    message = "Connect a Cobalt or yt-dlp streaming backend URL in Settings to download YouTube videos cleanly without HTTP 403.",
                     canOpenWebExtractor = true,
                     targetUrl = validation.canonicalUrl
                 )
@@ -431,11 +435,72 @@ class MediaFetcherRepository {
         }
     }.getOrNull()
 
+    suspend fun testBackendConnection(rawBaseUrl: String): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        val cleaned = resolveFetchEndpoint(rawBaseUrl)
+            ?: return@withContext false to "Enter a valid http:// or https:// Cobalt or yt-dlp API URL."
+        val host = runCatching { URI(cleaned).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (InstagramUrlParser.isInstagramHost(host) || InstagramUrlParser.isYouTubeHost(host)) {
+            return@withContext false to "Do not enter instagram.com or youtube.com. Enter your Cobalt or yt-dlp backend URL."
+        }
+
+        val origin = runCatching {
+            val u = URI(cleaned)
+            "${u.scheme}://${u.authority}"
+        }.getOrDefault(cleaned)
+
+        val candidates = listOf(cleaned, "$origin/health", "$origin/api/health").distinct()
+        var lastError = "Could not reach backend server."
+        for (url in candidates) {
+            try {
+                val req = Request.Builder()
+                    .url(url)
+                    .get()
+                    .header("Accept", "application/json,text/plain,*/*")
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    val contentType = resp.header("Content-Type").orEmpty()
+                    if (resp.isSuccessful && !looksLikeHtmlResponse(body, contentType)) {
+                        return@withContext true to "Connected to backend API (HTTP ${resp.code})"
+                    }
+                    if (looksLikeHtmlResponse(body, contentType)) {
+                        lastError = "Server returned HTML instead of JSON — verify your Cobalt / yt-dlp API path."
+                    } else if (resp.code == 405) {
+                        // POST-only endpoints (e.g. Cobalt `/` or `/api/fetch-reel`) commonly reply 405 to GET!
+                        return@withContext true to "Backend endpoint reachable (POST JSON ready)"
+                    } else {
+                        lastError = "Backend returned HTTP ${resp.code}."
+                    }
+                }
+            } catch (_: UnknownHostException) {
+                lastError = "Cannot resolve host — check the URL and internet connection."
+            } catch (_: SocketTimeoutException) {
+                lastError = "Connection timed out — is the backend server running?"
+            } catch (e: IOException) {
+                lastError = e.localizedMessage ?: "Network error while testing backend."
+            }
+        }
+        false to lastError
+    }
+
+    private fun formatToQualityHeight(format: com.example.domain.DownloadFormat): String = when (format) {
+        com.example.domain.DownloadFormat.UHD_4K -> "2160"
+        com.example.domain.DownloadFormat.QHD_2K -> "1440"
+        com.example.domain.DownloadFormat.HD_1080 -> "1080"
+        com.example.domain.DownloadFormat.SD_720 -> "720"
+        com.example.domain.DownloadFormat.SD_480 -> "480"
+        com.example.domain.DownloadFormat.SD_360 -> "360"
+        com.example.domain.DownloadFormat.LOW_240 -> "240"
+        com.example.domain.DownloadFormat.LOW_144 -> "144"
+        else -> "1080"
+    }
+
     private fun fetchFromBackend(
         endpoint: String,
         canonicalUrl: String,
         originalUrl: String,
-        shortcode: String
+        shortcode: String,
+        preferredFormat: com.example.domain.DownloadFormat = com.example.domain.DownloadFormat.HD_1080
     ): MediaFetchState {
         // Never POST to instagram.com or youtube.com if a user accidentally pasted it as an API endpoint
         val host = runCatching { URI(endpoint).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -448,13 +513,15 @@ class MediaFetcherRepository {
             )
         }
 
-        val isExplicitYtDlpPath = endpoint.contains("/api/fetch-reel", ignoreCase = true)
+        val qualityHeight = formatToQualityHeight(preferredFormat)
         val payload = JSONObject().apply {
             put("url", canonicalUrl)
-            if (!isExplicitYtDlpPath) {
-                put("videoQuality", "1080")
-                put("downloadMode", "auto")
-            }
+            put("videoQuality", qualityHeight)
+            put("quality", qualityHeight)
+            put("format", preferredFormat.id)
+            put("downloadMode", if (preferredFormat.isAudio) "audio" else "auto")
+            put("audioFormat", "mp3")
+            put("youtubeVideoCodec", "h264")
         }.toString()
 
         val request = Request.Builder()
@@ -518,7 +585,7 @@ class MediaFetcherRepository {
                     }
                 }
 
-                parseExtractorJson(bodyString, canonicalUrl, originalUrl, shortcode)
+                parseExtractorJson(bodyString, canonicalUrl, originalUrl, shortcode, backendEndpoint = endpoint)
             }
         } catch (_: UnknownHostException) {
             MediaFetchState.Error(
@@ -563,6 +630,29 @@ class MediaFetcherRepository {
             trimmed.startsWith("<")
     }
 
+    internal fun resolveProxyUrl(rawUrl: String?, backendEndpoint: String?): String? {
+        val cleaned = rawUrl?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        if (cleaned.startsWith("https://", ignoreCase = true) ||
+            cleaned.startsWith("http://", ignoreCase = true)
+        ) {
+            return cleaned
+        }
+        val base = backendEndpoint?.trim()?.takeIf { it.isNotBlank() } ?: return cleaned
+        val parsedBase = runCatching { java.net.URI(base) }.getOrNull() ?: return cleaned
+        return runCatching {
+            if (cleaned.startsWith("/")) {
+                val origin = buildString {
+                    append(parsedBase.scheme)
+                    append("://")
+                    append(parsedBase.authority)
+                }
+                origin + cleaned
+            } else {
+                parsedBase.resolve(cleaned).toString()
+            }
+        }.getOrDefault(cleaned)
+    }
+
     /**
      * Parses Cobalt API responses (`status`: tunnel/redirect/stream/picker/error) and
      * yt-dlp `/api/fetch-reel` JSON responses safely — NEVER crashes on HTML or non-JSON bodies!
@@ -571,7 +661,8 @@ class MediaFetcherRepository {
         bodyString: String,
         canonicalUrl: String,
         originalUrl: String,
-        shortcode: String
+        shortcode: String,
+        backendEndpoint: String? = null
     ): MediaFetchState {
         val trimmed = bodyString.trim()
         if (trimmed.isEmpty() || looksLikeHtmlResponse(trimmed) || !trimmed.startsWith("{")) {
@@ -607,12 +698,24 @@ class MediaFetcherRepository {
             )
         }
 
+        val headerObj = json.optJSONObject("headers")
+        val customUserAgent = json.optString("userAgent").ifBlank {
+            headerObj?.optString("User-Agent").orEmpty()
+        }.ifBlank { null }
+        val customReferer = json.optString("referer").ifBlank {
+            headerObj?.optString("Referer").orEmpty()
+        }.ifBlank { null }
+
         // Cobalt direct tunnel/redirect/stream response
         if (status in setOf("tunnel", "redirect", "stream") && json.optString("url").isNotBlank()) {
-            val directUrl = json.optString("url").trim()
+            val directUrl = resolveProxyUrl(json.optString("url"), backendEndpoint)
+                ?: json.optString("url").trim()
             val fileName = json.optString("filename").ifBlank { "Video $shortcode" }
             val isAudio = fileName.endsWith(".mp3", true) || fileName.endsWith(".m4a", true)
             val isImage = fileName.endsWith(".jpg", true) || fileName.endsWith(".jpeg", true) || fileName.endsWith(".png", true)
+            val isProxied = status == "tunnel" ||
+                !directUrl.contains("googlevideo.com", ignoreCase = true) ||
+                backendEndpoint != null
             return MediaFetchState.Success(
                 ReelMetadata(
                     canonicalUrl = canonicalUrl,
@@ -620,7 +723,7 @@ class MediaFetcherRepository {
                     shortcode = shortcode,
                     title = fileName.substringBeforeLast('.').replace('_', ' ').ifBlank { "Video $shortcode" },
                     creatorHandle = "@extractor",
-                    caption = "Extracted via Cobalt-compatible API — ready to save to Downloads & Gallery.",
+                    caption = "Extracted via Cobalt-compatible proxy API — ready to save to Downloads & Gallery.",
                     durationSeconds = if (isImage) 0 else 30,
                     baseSizeBytes1080p = if (isImage) 850_000L else 14_000_000L,
                     thumbnailUrl = if (isImage) directUrl else null,
@@ -630,7 +733,10 @@ class MediaFetcherRepository {
                     audioUrlMp3 = if (isAudio) directUrl else null,
                     imageUrl = if (isImage) directUrl else null,
                     isImagePost = isImage,
-                    isDemo = false
+                    isDemo = false,
+                    refererUrl = customReferer,
+                    downloadUserAgent = customUserAgent,
+                    isProxiedByBackend = isProxied
                 )
             )
         }
@@ -642,10 +748,11 @@ class MediaFetcherRepository {
                 for (i in 0 until picker.length()) {
                     val item = picker.optJSONObject(i) ?: continue
                     val type = item.optString("type").lowercase()
-                    val url = item.optString("url").trim()
-                    if (url.isNotBlank() && (type == "video" || i == 0)) {
+                    val url = resolveProxyUrl(item.optString("url"), backendEndpoint) ?: continue
+                    if (type == "video" || i == 0) {
                         val isImage = type == "photo" || type == "image"
-                        val thumb = item.optString("thumb").ifBlank { if (isImage) url else null }
+                        val thumb = resolveProxyUrl(item.optString("thumb"), backendEndpoint)
+                            ?: if (isImage) url else null
                         return MediaFetchState.Success(
                             ReelMetadata(
                                 canonicalUrl = canonicalUrl,
@@ -660,10 +767,13 @@ class MediaFetcherRepository {
                                 thumbnailResName = "img_reel_tech",
                                 videoUrl1080p = if (isImage) null else url,
                                 videoUrl720p = if (isImage) null else url,
-                                audioUrlMp3 = json.optString("audio").ifBlank { null },
+                                audioUrlMp3 = resolveProxyUrl(json.optString("audio"), backendEndpoint),
                                 imageUrl = if (isImage) url else null,
                                 isImagePost = isImage,
-                                isDemo = false
+                                isDemo = false,
+                                refererUrl = customReferer,
+                                downloadUserAgent = customUserAgent,
+                                isProxiedByBackend = !url.contains("googlevideo.com", ignoreCase = true)
                             )
                         )
                     }
@@ -671,15 +781,26 @@ class MediaFetcherRepository {
             }
         }
 
-        // Standard yt-dlp `/api/fetch-reel` schema
-        val video1080 = json.optString("videoUrl1080p").ifBlank {
+        // Standard yt-dlp `/api/fetch-reel` or streaming proxy schema
+        val proxyOrStream = resolveProxyUrl(
+            json.optString("proxyUrl").ifBlank {
+                json.optString("streamUrl").ifBlank {
+                    json.optString("downloadUrl").ifBlank { null }
+                }
+            },
+            backendEndpoint
+        )
+        val rawVideo1080 = json.optString("videoUrl1080p").ifBlank {
             json.optString("videoUrl").ifBlank { null }
         }
-        val video720 = json.optString("videoUrl720p").ifBlank { video1080 }
-        val audioMp3 = json.optString("audioUrlMp3").ifBlank {
+        val video1080 = resolveProxyUrl(rawVideo1080, backendEndpoint) ?: proxyOrStream
+        val rawVideo720 = json.optString("videoUrl720p").ifBlank { null }
+        val video720 = resolveProxyUrl(rawVideo720, backendEndpoint) ?: video1080
+        val rawAudioMp3 = json.optString("audioUrlMp3").ifBlank {
             json.optString("audioUrl").ifBlank { null }
         }
-        val imageUrl = json.optString("imageUrl").ifBlank { null }
+        val audioMp3 = resolveProxyUrl(rawAudioMp3, backendEndpoint)
+        val imageUrl = resolveProxyUrl(json.optString("imageUrl").ifBlank { null }, backendEndpoint)
 
         if (video1080 == null && video720 == null && audioMp3 == null && imageUrl == null) {
             return MediaFetchState.Error(
@@ -692,6 +813,10 @@ class MediaFetcherRepository {
         }
 
         val isImageOnly = video1080 == null && video720 == null && audioMp3 == null && imageUrl != null
+        val isProxiedByBackend = proxyOrStream != null ||
+            (backendEndpoint != null && (video1080?.contains("googlevideo.com", true) != true))
+        val effectiveThumb = resolveProxyUrl(json.optString("thumbnailUrl").ifBlank { null }, backendEndpoint)
+            ?: imageUrl
         return MediaFetchState.Success(
             ReelMetadata(
                 canonicalUrl = canonicalUrl,
@@ -701,17 +826,20 @@ class MediaFetcherRepository {
                 creatorHandle = json.optString("creatorHandle").ifBlank { "@creator" }.let {
                     if (it.startsWith("@")) it else "@$it"
                 },
-                caption = json.optString("caption").ifBlank { "Saved from Instagram" },
+                caption = json.optString("caption").ifBlank { "Extracted via streaming backend proxy" },
                 durationSeconds = if (isImageOnly) 0 else json.optInt("durationSeconds", 30).coerceAtLeast(1),
                 baseSizeBytes1080p = json.optLong("fileSizeBytes", if (isImageOnly) 850_000L else 14_500_000L).coerceAtLeast(80_000L),
-                thumbnailUrl = json.optString("thumbnailUrl").ifBlank { imageUrl },
+                thumbnailUrl = effectiveThumb,
                 thumbnailResName = "img_reel_tech",
                 videoUrl1080p = video1080,
                 videoUrl720p = video720,
                 audioUrlMp3 = audioMp3,
                 imageUrl = imageUrl,
                 isImagePost = isImageOnly,
-                isDemo = false
+                isDemo = false,
+                refererUrl = customReferer,
+                downloadUserAgent = customUserAgent,
+                isProxiedByBackend = isProxiedByBackend
             )
         )
     }
@@ -720,12 +848,14 @@ class MediaFetcherRepository {
         canonicalUrl: String,
         originalUrl: String,
         videoId: String,
-        isShort: Boolean
+        isShort: Boolean,
+        excludeClientNames: Set<String> = emptySet()
     ): MediaFetchState = youtubeExtractor.extract(
         canonicalUrl = canonicalUrl,
         originalUrl = originalUrl,
         videoId = videoId,
-        isShort = isShort
+        isShort = isShort,
+        excludeClientNames = excludeClientNames
     )
 
     internal fun extractYtInitialPlayerJson(html: String): String? =
