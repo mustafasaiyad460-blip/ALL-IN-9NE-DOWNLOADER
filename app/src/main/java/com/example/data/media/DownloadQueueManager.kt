@@ -159,14 +159,19 @@ class DownloadQueueManager(
                         runAdaptiveMuxedDownload(task)
                     } catch (e: CancellationException) {
                         throw e
-                    } catch (_: Exception) {
+                    } catch (muxErr: Exception) {
                         val fallbackUrl = task.metadata.progressiveVideoUrl
-                            ?: throw IllegalStateException("Could not merge high-quality YouTube video & audio streams.")
-                        runRealHttpDownloadWithRetry(task, fallbackUrl)
+                        if (!fallbackUrl.isNullOrBlank()) {
+                            runRealHttpDownloadWithRetry(task, fallbackUrl)
+                        } else {
+                            throw IllegalStateException(
+                                muxErr.message ?: "Failed to merge YouTube video and audio streams."
+                            )
+                        }
                     }
                 }
                 isGoogleVideoStream -> {
-                    // Use OkHttp directly for googlevideo.com so client-matched User-Agent is guaranteed
+                    // Use OkHttp directly for googlevideo.com so client-matched User-Agent & chunked Range work
                     runRealHttpDownloadWithRetry(task, streamUrl)
                 }
                 else -> {
@@ -350,47 +355,60 @@ class DownloadQueueManager(
 
     private suspend fun runAdaptiveMuxedDownload(task: DownloadTask): SavedReelEntity =
         withContext(Dispatchers.IO) {
+            val opt = task.metadata.optionFor(task.format)
             val videoUrl = task.metadata.adaptiveVideoUrlFor(task.format)
-                ?: throw IllegalStateException("Adaptive video URL missing.")
-            val audioUrl = task.metadata.adaptiveAudioUrlM4a
-                ?: throw IllegalStateException("Adaptive audio URL missing.")
+                ?: throw IllegalStateException("Adaptive video URL missing for ${task.format.shortLabel}.")
+            val audioUrl = task.metadata.adaptiveAudioUrlFor(task.format)
+                ?: throw IllegalStateException("Adaptive audio URL missing for ${task.format.shortLabel}.")
+            val isWebm = opt?.containerExt.equals("webm", ignoreCase = true)
+            val outExt = if (isWebm) "webm" else "mp4"
+            val outMime = if (isWebm) "video/webm" else "video/mp4"
 
             val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
             val tempDir = File(context.cacheDir, "mux_tmp").apply { mkdirs() }
             val token = "${task.metadata.shortcode}_${System.currentTimeMillis() % 100000}"
-            val tempVideo = File(tempDir, "${token}_video.mp4")
-            val tempAudio = File(tempDir, "${token}_audio.m4a")
+            val tempVideo = File(tempDir, "${token}_video.$outExt")
+            val tempAudio = File(tempDir, if (isWebm) "${token}_audio.webm" else "${token}_audio.m4a")
             val safeName = SystemDownloadHelper.buildSafeFileName(
                 task.metadata.title,
                 task.metadata.shortcode,
-                "mp4"
+                outExt
             )
             val outputFile = File(downloadsDir, safeName)
 
             try {
-                // Phase 1: Download adaptive H.264 video (0% -> 76%)
-                streamUrlToFile(
+                // Phase 1: Download adaptive video (0% -> 76%)
+                streamUrlWithFallback(
                     task = task,
                     streamUrl = videoUrl,
                     targetFile = tempVideo,
                     progressStart = 0f,
-                    progressEnd = 0.76f
+                    progressEnd = 0.76f,
+                    label = "video"
                 )
-                // Phase 2: Download adaptive AAC audio (76% -> 94%)
-                streamUrlToFile(
+                // Phase 2: Download adaptive audio (76% -> 94%)
+                streamUrlWithFallback(
                     task = task,
                     streamUrl = audioUrl,
                     targetFile = tempAudio,
                     progressStart = 0.76f,
-                    progressEnd = 0.94f
+                    progressEnd = 0.94f,
+                    label = "audio"
                 )
-                // Phase 3: Lossless native MP4 mux (94% -> 99%)
+                // Phase 3: Lossless native MP4/WebM mux (94% -> 99%)
                 updateTask(task.id) {
                     it.copy(progress = 0.96f, speedBytesPerSec = 0L)
                 }
-                val muxed = MediaMuxerHelper.muxVideoAndAudio(tempVideo, tempAudio, outputFile)
-                if (!muxed) {
-                    throw IllegalStateException("Failed to merge video and audio tracks on device.")
+                val muxResult = MediaMuxerHelper.muxVideoAndAudio(
+                    videoFile = tempVideo,
+                    audioFile = tempAudio,
+                    outputFile = outputFile,
+                    useWebmContainer = isWebm
+                )
+                if (!muxResult.success) {
+                    throw IllegalStateException(
+                        "Merge failed: ${muxResult.error ?: "unsupported stream format"}"
+                    )
                 }
 
                 var exportedGalleryUri: String? = null
@@ -400,8 +418,8 @@ class DownloadQueueManager(
                         sourceFile = outputFile,
                         displayTitle = task.metadata.title,
                         format = task.format,
-                        extensionOverride = "mp4",
-                        mimeTypeOverride = "video/mp4"
+                        extensionOverride = outExt,
+                        mimeTypeOverride = outMime
                     ).onSuccess { uri ->
                         exportedGalleryUri = uri
                     }.onFailure { err ->
@@ -437,32 +455,139 @@ class DownloadQueueManager(
             }
         }
 
+    private fun buildStreamRequest(
+        task: DownloadTask,
+        streamUrl: String,
+        rangeHeader: String? = null
+    ): Request {
+        val isGoogleVideo = streamUrl.contains("googlevideo.com", ignoreCase = true)
+        val effectiveUa = task.metadata.downloadUserAgent?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        val isMobileAppUa = effectiveUa.startsWith("com.google.", ignoreCase = true)
+
+        val requestBuilder = Request.Builder()
+            .url(streamUrl)
+            .header("Accept", "*/*")
+            .header("Accept-Encoding", "identity")
+            .header("User-Agent", effectiveUa)
+            .get()
+
+        // Mobile YouTube app clients must NOT send a web Referer to googlevideo.com (triggers HTTP 403)
+        if (!task.metadata.refererUrl.isNullOrBlank() && !(isGoogleVideo && isMobileAppUa)) {
+            requestBuilder.header("Referer", task.metadata.refererUrl)
+        }
+        if (!rangeHeader.isNullOrBlank()) {
+            requestBuilder.header("Range", rangeHeader)
+        }
+        return requestBuilder.build()
+    }
+
+    private fun streamUrlWithFallback(
+        task: DownloadTask,
+        streamUrl: String,
+        targetFile: File,
+        progressStart: Float,
+        progressEnd: Float,
+        label: String
+    ): Long {
+        return try {
+            streamUrlToFile(task, streamUrl, targetFile, progressStart, progressEnd, label)
+        } catch (firstErr: Exception) {
+            // For googlevideo.com throttling or HTTP 403 on unbounded GET, retry in 4 MB Range chunks
+            if (streamUrl.contains("googlevideo.com", ignoreCase = true)) {
+                streamGoogleVideoInChunks(task, streamUrl, targetFile, progressStart, progressEnd, label, firstErr)
+            } else {
+                throw firstErr
+            }
+        }
+    }
+
+    private fun streamGoogleVideoInChunks(
+        task: DownloadTask,
+        streamUrl: String,
+        targetFile: File,
+        progressStart: Float,
+        progressEnd: Float,
+        label: String,
+        originalError: Exception
+    ): Long {
+        val clen = Regex("[?&]clen=([0-9]+)").find(streamUrl)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            ?: throw originalError
+        if (clen < 1024L) throw originalError
+
+        val chunkSize = 4L * 1024L * 1024L // 4 MB chunks
+        var offset = 0L
+        var lastTick = System.currentTimeMillis()
+        var windowBytes = 0L
+
+        runCatching { targetFile.delete() }
+        BufferedOutputStream(FileOutputStream(targetFile), 64 * 1024).use { output ->
+            val buffer = ByteArray(64 * 1024)
+            while (offset < clen) {
+                val end = minOf(offset + chunkSize - 1L, clen - 1L)
+                val req = buildStreamRequest(task, streamUrl, rangeHeader = "bytes=$offset-$end")
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful && resp.code != 206) {
+                        throw IllegalStateException("YouTube $label stream returned HTTP ${resp.code}.")
+                    }
+                    val body = resp.body ?: throw IllegalStateException("Empty YouTube $label chunk.")
+                    var readThisChunk = 0L
+                    body.byteStream().use { input ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            readThisChunk += read
+                            windowBytes += read
+                            val downloaded = offset + readThisChunk
+                            val now = System.currentTimeMillis()
+                            val elapsed = now - lastTick
+                            if (elapsed >= 150L) {
+                                val speed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
+                                val frac = (downloaded.toFloat() / clen.toFloat()).coerceIn(0f, 1f)
+                                val scaled = progressStart + (progressEnd - progressStart) * frac
+                                updateTask(task.id) {
+                                    it.copy(
+                                        progress = scaled.coerceIn(0f, 0.98f),
+                                        bytesDownloaded = downloaded,
+                                        totalBytes = clen,
+                                        speedBytesPerSec = speed
+                                    )
+                                }
+                                windowBytes = 0L
+                                lastTick = now
+                            }
+                        }
+                    }
+                    if (readThisChunk <= 0L) {
+                        throw IllegalStateException("YouTube $label download stalled.")
+                    }
+                    offset += readThisChunk
+                }
+            }
+            output.flush()
+        }
+        return offset
+    }
+
     private fun streamUrlToFile(
         task: DownloadTask,
         streamUrl: String,
         targetFile: File,
         progressStart: Float,
-        progressEnd: Float
+        progressEnd: Float,
+        label: String = "media"
     ): Long {
-        val effectiveUa = task.metadata.downloadUserAgent?.takeIf { it.isNotBlank() }
-            ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-        val requestBuilder = Request.Builder()
-            .url(streamUrl)
-            .header("Accept", "*/*")
-            .header("User-Agent", effectiveUa)
-            .get()
-        if (!task.metadata.refererUrl.isNullOrBlank()) {
-            requestBuilder.header("Referer", task.metadata.refererUrl)
-        }
+        val request = buildStreamRequest(task, streamUrl)
 
-        httpClient.newCall(requestBuilder.build()).execute().use { response ->
+        httpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
-                throw IllegalStateException("Media server returned HTTP ${response.code} while downloading video.")
+                throw IllegalStateException("Media server returned HTTP ${response.code} for $label stream.")
             }
-            val body = response.body ?: throw IllegalStateException("Empty response body from media server.")
+            val body = response.body ?: throw IllegalStateException("Empty response body from $label server.")
             val contentType = body.contentType()?.toString().orEmpty()
             if (contentType.contains("text/html", ignoreCase = true)) {
-                throw IllegalStateException("Server returned a web page instead of a media file.")
+                throw IllegalStateException("Server returned a web page instead of a $label file.")
             }
             val contentLength = body.contentLength().takeIf { it > 0L }
                 ?: task.metadata.estimatedSizeBytes(task.format)
@@ -505,7 +630,7 @@ class DownloadQueueManager(
 
             if (downloaded < 1024L) {
                 targetFile.delete()
-                throw IllegalStateException("Downloaded file was too small to be a valid media stream.")
+                throw IllegalStateException("Downloaded $label file was too small to be valid.")
             }
             return downloaded
         }
@@ -516,12 +641,26 @@ class DownloadQueueManager(
         streamUrl: String
     ): SavedReelEntity = withContext(Dispatchers.IO) {
         val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
+        val opt = task.metadata.optionFor(task.format)
         val isM4aAudio = task.format.isAudio &&
-            (streamUrl.contains("mime=audio%2fmp4", true) ||
+            (opt?.containerExt.equals("m4a", true) ||
+                streamUrl.contains("mime=audio%2fmp4", true) ||
                 streamUrl.contains("mime=audio/mp4", true) ||
                 streamUrl.contains(".m4a", true))
-        val effectiveExt = if (isM4aAudio) "m4a" else task.format.extension
-        val effectiveMime = if (isM4aAudio) "audio/mp4" else task.format.mimeType
+        val isWebmAudio = task.format.isAudio &&
+            (opt?.containerExt.equals("webm", true) ||
+                streamUrl.contains("mime=audio%2fwebm", true) ||
+                streamUrl.contains("mime=audio/webm", true))
+        val effectiveExt = when {
+            isM4aAudio -> "m4a"
+            isWebmAudio -> "webm"
+            else -> task.format.extension
+        }
+        val effectiveMime = when {
+            isM4aAudio -> "audio/mp4"
+            isWebmAudio -> "audio/webm"
+            else -> task.format.mimeType
+        }
 
         val safeName = SystemDownloadHelper.buildSafeFileName(
             task.metadata.title,
@@ -530,12 +669,13 @@ class DownloadQueueManager(
         )
         val targetFile = File(downloadsDir, safeName)
 
-        val downloaded = streamUrlToFile(
+        val downloaded = streamUrlWithFallback(
             task = task,
             streamUrl = streamUrl,
             targetFile = targetFile,
             progressStart = 0f,
-            progressEnd = 0.96f
+            progressEnd = 0.96f,
+            label = if (task.format.isAudio) "audio" else "video"
         )
 
         var exportedGalleryUri: String? = null

@@ -214,4 +214,77 @@ class ExampleRobolectricTest {
     assertTrue(res is MediaFetchState.Error)
     assertTrue((res as MediaFetchState.Error).message.contains("age", ignoreCase = true))
   }
+
+  @Test
+  fun `builds full YouTube quality ladder including 4K WebM and portrait Shorts`() {
+    val fetcher = MediaFetcherRepository()
+    val fullJson = """
+      {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "Full Quality Test", "author": "Creator", "lengthSeconds": "60"},
+        "streamingData": {
+          "formats": [
+            {"width": 640, "height": 360, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "url": "https://cdn.example/360_prog.mp4", "contentLength": "3000000"}
+          ],
+          "adaptiveFormats": [
+            {"width": 3840, "height": 2160, "mimeType": "video/webm; codecs=\"vp9\"", "bitrate": 12000000, "url": "https://cdn.example/4k.webm", "contentLength": "90000000"},
+            {"width": 2560, "height": 1440, "mimeType": "video/webm; codecs=\"vp9\"", "bitrate": 6000000, "url": "https://cdn.example/2k.webm", "contentLength": "45000000"},
+            {"width": 1920, "height": 1080, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "bitrate": 4000000, "url": "https://cdn.example/1080.mp4", "contentLength": "22000000"},
+            {"width": 1280, "height": 720, "mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "bitrate": 2200000, "url": "https://cdn.example/720.mp4", "contentLength": "12000000"},
+            {"width": 854, "height": 480, "mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "bitrate": 1000000, "url": "https://cdn.example/480.mp4", "contentLength": "6000000"},
+            {"width": 426, "height": 240, "mimeType": "video/mp4; codecs=\"avc1.4d4015\"", "bitrate": 400000, "url": "https://cdn.example/240.mp4", "contentLength": "2400000"},
+            {"width": 256, "height": 144, "mimeType": "video/mp4; codecs=\"avc1.4d400c\"", "bitrate": 200000, "url": "https://cdn.example/144.mp4", "contentLength": "1200000"},
+            {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 128000, "url": "https://cdn.example/audio.m4a", "contentLength": "960000"},
+            {"mimeType": "audio/webm; codecs=\"opus\"", "bitrate": 160000, "url": "https://cdn.example/audio.webm", "contentLength": "1200000"}
+          ]
+        }
+      }
+    """.trimIndent()
+    val res = fetcher.parseYouTubePlayerResponse(
+      playerJson = fullJson,
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      videoId = "u-KZg2Wx1jQ",
+      isShort = false
+    )
+    assertTrue(res is MediaFetchState.Success)
+    val meta = (res as MediaFetchState.Success).metadata
+    val available = meta.availableFormats()
+    assertTrue(available.contains(com.example.domain.DownloadFormat.UHD_4K))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.QHD_2K))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.HD_1080))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.SD_720))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.SD_480))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.SD_360))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.LOW_240))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.LOW_144))
+    assertTrue(available.contains(com.example.domain.DownloadFormat.AUDIO_MP3))
+    assertEquals("webm", meta.optionFor(com.example.domain.DownloadFormat.UHD_4K)?.containerExt)
+    assertEquals("mp4", meta.optionFor(com.example.domain.DownloadFormat.HD_1080)?.containerExt)
+    assertTrue(meta.optionFor(com.example.domain.DownloadFormat.SD_360)?.isProgressive == true)
+
+    // Portrait YouTube Short (1080x1920) must map to HD_1080, not QHD_2K/UHD_4K
+    val shortJson = """
+      {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "Vertical Short", "author": "Creator", "lengthSeconds": "30"},
+        "streamingData": {
+          "adaptiveFormats": [
+            {"width": 1080, "height": 1920, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "bitrate": 3500000, "url": "https://cdn.example/short1080.mp4", "contentLength": "9000000"},
+            {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 128000, "url": "https://cdn.example/audio.m4a", "contentLength": "480000"}
+          ]
+        }
+      }
+    """.trimIndent()
+    val shortRes = fetcher.parseYouTubePlayerResponse(
+      playerJson = shortJson,
+      canonicalUrl = "https://www.youtube.com/shorts/AbCdEfGh123",
+      originalUrl = "https://www.youtube.com/shorts/AbCdEfGh123",
+      videoId = "AbCdEfGh123",
+      isShort = true
+    )
+    assertTrue(shortRes is MediaFetchState.Success)
+    val shortMeta = (shortRes as MediaFetchState.Success).metadata
+    assertTrue(shortMeta.optionFor(com.example.domain.DownloadFormat.HD_1080) != null)
+  }
 }

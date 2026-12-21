@@ -1,7 +1,9 @@
 package com.example.data.media
 
+import com.example.domain.DownloadFormat
 import com.example.domain.MediaFetchState
 import com.example.domain.ReelMetadata
+import com.example.domain.VideoQualityOption
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -91,8 +93,10 @@ class YouTubeInnerTubeExtractor(
         // Grab reliable title/author/thumb from public oEmbed first
         val oembed = fetchOEmbed(canonicalUrl, videoId)
 
-        var bestFallback: MediaFetchState.Success? = null
-        var bestFallbackHeight = 0
+        var bestResult: MediaFetchState.Success? = null
+        var bestScore = -1
+        var progressiveBackupUrl: String? = null
+        var progressiveBackupUa: String? = null
         var lastNetworkError: String? = null
         var lastPlayabilityReason: String? = null
 
@@ -130,14 +134,23 @@ class YouTubeInnerTubeExtractor(
 
                     when (parsed) {
                         is MediaFetchState.Success -> {
-                            val quality = estimateBestHeight(parsed.metadata)
-                            // If we already got 1080p (or 720p with audio), return immediately!
-                            if (quality >= 1080 || (quality >= 720 && !parsed.metadata.adaptiveVideoUrl720p.isNullOrBlank())) {
-                                return parsed
+                            val meta = parsed.metadata
+                            if (!meta.progressiveVideoUrl.isNullOrBlank() && progressiveBackupUrl == null) {
+                                progressiveBackupUrl = meta.progressiveVideoUrl
+                                progressiveBackupUa = meta.downloadUserAgent
                             }
-                            if (quality > bestFallbackHeight || bestFallback == null) {
-                                bestFallback = parsed
-                                bestFallbackHeight = quality
+                            val quality = estimateBestHeight(meta)
+                            val optionBonus = meta.qualityOptions.size * 10
+                            val hasProgBonus = if (!meta.progressiveVideoUrl.isNullOrBlank()) 500 else 0
+                            val score = quality + optionBonus + hasProgBonus
+
+                            if (score > bestScore || bestResult == null) {
+                                bestResult = parsed
+                                bestScore = score
+                            }
+                            // Stop early once we have high-res options AND a guaranteed progressive backup
+                            if (quality >= 1080 && !meta.progressiveVideoUrl.isNullOrBlank()) {
+                                return parsed
                             }
                         }
                         is MediaFetchState.Error -> {
@@ -157,8 +170,15 @@ class YouTubeInnerTubeExtractor(
             }
         }
 
-        if (bestFallback != null) {
-            return bestFallback
+        bestResult?.let { winner ->
+            val meta = winner.metadata
+            val patched = if (meta.progressiveVideoUrl.isNullOrBlank() && !progressiveBackupUrl.isNullOrBlank()) {
+                meta.copy(
+                    progressiveVideoUrl = progressiveBackupUrl,
+                    downloadUserAgent = meta.downloadUserAgent ?: progressiveBackupUa
+                )
+            } else meta
+            return MediaFetchState.Success(patched)
         }
 
         // Layer 2: HTML watch/shorts page scrape fallback (ytInitialPlayerResponse)
@@ -359,8 +379,10 @@ class YouTubeInnerTubeExtractor(
     private data class StreamCandidate(
         val url: String,
         val height: Int,
+        val resolutionLabel: Int,
         val contentLength: Long,
         val isH264: Boolean,
+        val isWebmVp9: Boolean,
         val bitrate: Int
     )
 
@@ -422,12 +444,17 @@ class YouTubeInnerTubeExtractor(
                 val directUrl = item.optString("url").trim()
                 val mime = item.optString("mimeType").lowercase()
                 if (directUrl.startsWith("http") && mime.contains("video/mp4")) {
+                    val h = item.optInt("height", 360)
+                    val w = item.optInt("width", 0)
+                    val res = if (w > 0 && h > 0) minOf(w, h) else h
                     progressiveList.add(
                         StreamCandidate(
                             url = directUrl,
-                            height = item.optInt("height", 360),
+                            height = h,
+                            resolutionLabel = res,
                             contentLength = item.optString("contentLength").toLongOrNull() ?: 0L,
                             isH264 = mime.contains("avc1"),
+                            isWebmVp9 = false,
                             bitrate = item.optInt("bitrate", 0)
                         )
                     )
@@ -435,12 +462,14 @@ class YouTubeInnerTubeExtractor(
             }
         }
 
-        val adaptiveVideoList = mutableListOf<StreamCandidate>()
+        val adaptiveMp4List = mutableListOf<StreamCandidate>()
+        val adaptiveWebmList = mutableListOf<StreamCandidate>()
         var bestAudioM4aUrl: String? = null
         var bestAudioM4aBitrate = -1
         var bestAudioM4aSize = 0L
-        var bestAudioOtherUrl: String? = null
-        var bestAudioOtherBitrate = -1
+        var bestAudioWebmUrl: String? = null
+        var bestAudioWebmBitrate = -1
+        var bestAudioWebmSize = 0L
 
         streamingData?.optJSONArray("adaptiveFormats")?.let { adaptive ->
             for (i in 0 until adaptive.length()) {
@@ -450,21 +479,36 @@ class YouTubeInnerTubeExtractor(
                 if (!directUrl.startsWith("http")) continue
                 val contentLength = item.optString("contentLength").toLongOrNull() ?: 0L
                 val bitrate = item.optInt("bitrate", 0)
+                val h = item.optInt("height", 0)
+                val w = item.optInt("width", 0)
+                val res = if (w > 0 && h > 0) minOf(w, h) else h
 
                 when {
-                    mime.startsWith("video/mp4") -> {
-                        val height = item.optInt("height", 0)
-                        if (height > 0) {
-                            adaptiveVideoList.add(
-                                StreamCandidate(
-                                    url = directUrl,
-                                    height = height,
-                                    contentLength = contentLength,
-                                    isH264 = mime.contains("avc1"),
-                                    bitrate = bitrate
-                                )
+                    mime.startsWith("video/mp4") && h > 0 -> {
+                        adaptiveMp4List.add(
+                            StreamCandidate(
+                                url = directUrl,
+                                height = h,
+                                resolutionLabel = res,
+                                contentLength = contentLength,
+                                isH264 = mime.contains("avc1"),
+                                isWebmVp9 = false,
+                                bitrate = bitrate
                             )
-                        }
+                        )
+                    }
+                    mime.startsWith("video/webm") && h > 0 -> {
+                        adaptiveWebmList.add(
+                            StreamCandidate(
+                                url = directUrl,
+                                height = h,
+                                resolutionLabel = res,
+                                contentLength = contentLength,
+                                isH264 = false,
+                                isWebmVp9 = mime.contains("vp9") || mime.contains("vp09"),
+                                bitrate = bitrate
+                            )
+                        )
                     }
                     mime.startsWith("audio/mp4") -> {
                         if (bitrate > bestAudioM4aBitrate) {
@@ -474,36 +518,123 @@ class YouTubeInnerTubeExtractor(
                         }
                     }
                     mime.startsWith("audio/webm") -> {
-                        if (bitrate > bestAudioOtherBitrate) {
-                            bestAudioOtherBitrate = bitrate
-                            bestAudioOtherUrl = directUrl
+                        if (bitrate > bestAudioWebmBitrate) {
+                            bestAudioWebmBitrate = bitrate
+                            bestAudioWebmUrl = directUrl
+                            bestAudioWebmSize = contentLength
                         }
                     }
                 }
             }
         }
 
-        val bestAudioUrl = bestAudioM4aUrl ?: bestAudioOtherUrl
-        val sortedProgressive = progressiveList.sortedByDescending { it.height }
+        val bestAudioUrl = bestAudioM4aUrl ?: bestAudioWebmUrl
+        val bestAudioSize = if (bestAudioM4aUrl != null) bestAudioM4aSize else bestAudioWebmSize
+        val sortedProgressive = progressiveList.sortedByDescending { it.resolutionLabel }
         val bestProgressive = sortedProgressive.firstOrNull()
 
-        // Prefer H.264 (avc1) adaptive streams so Android's built-in MediaMuxer merges reliably on all devices
-        val muxableAdaptive = adaptiveVideoList
+        // Prefer H.264 (avc1) for universal Android MP4 muxing; fall back to VP9/WebM for 4K/2K
+        val preferredMp4Adaptive = adaptiveMp4List
             .filter { it.isH264 }
-            .ifEmpty { adaptiveVideoList.filter { it.height <= 1080 } }
-            .sortedWith(compareByDescending<StreamCandidate> { it.height }.thenByDescending { it.bitrate })
+            .ifEmpty { adaptiveMp4List }
+            .sortedWith(compareByDescending<StreamCandidate> { it.resolutionLabel }.thenByDescending { it.bitrate })
+        val preferredWebmAdaptive = adaptiveWebmList
+            .sortedWith(compareByDescending<StreamCandidate> { it.resolutionLabel }.thenByDescending { it.bitrate })
 
-        val adaptive1080 = if (!bestAudioM4aUrl.isNullOrBlank()) {
-            muxableAdaptive.firstOrNull { it.height in 721..1080 }
-                ?: muxableAdaptive.firstOrNull { it.height <= 1080 }
-        } else null
+        fun mapBucket(res: Int): DownloadFormat? = when {
+            res >= 1900 -> DownloadFormat.UHD_4K
+            res in 1300..1899 -> DownloadFormat.QHD_2K
+            res in 900..1299 -> DownloadFormat.HD_1080
+            res in 620..899 -> DownloadFormat.SD_720
+            res in 420..619 -> DownloadFormat.SD_480
+            res in 300..419 -> DownloadFormat.SD_360
+            res in 200..299 -> DownloadFormat.LOW_240
+            res in 100..199 -> DownloadFormat.LOW_144
+            else -> null
+        }
 
-        val adaptive720 = if (!bestAudioM4aUrl.isNullOrBlank()) {
-            muxableAdaptive.firstOrNull { it.height in 481..720 }
-                ?: muxableAdaptive.firstOrNull { it.height <= 720 }
-        } else null
+        val optionsMap = linkedMapOf<DownloadFormat, VideoQualityOption>()
 
-        if (bestProgressive == null && adaptive1080 == null && adaptive720 == null && bestAudioUrl == null) {
+        // 1. Add all real progressive MP4 streams (instant single-file download with built-in audio)
+        for (prog in sortedProgressive) {
+            val fmt = mapBucket(prog.resolutionLabel) ?: continue
+            if (!optionsMap.containsKey(fmt)) {
+                optionsMap[fmt] = VideoQualityOption(
+                    format = fmt,
+                    streamUrl = prog.url,
+                    audioUrl = null,
+                    sizeBytes = prog.contentLength.coerceAtLeast((duration * fmt.sizeMultiplier * 220_000L).toLong()),
+                    containerExt = "mp4",
+                    mimeType = "video/mp4",
+                    isProgressive = true,
+                    codecHint = "progressive"
+                )
+            }
+        }
+
+        // 2. Add H.264/MP4 adaptive streams (losslessly muxed with AAC M4A audio on-device)
+        if (!bestAudioM4aUrl.isNullOrBlank()) {
+            for (cand in preferredMp4Adaptive) {
+                val fmt = mapBucket(cand.resolutionLabel) ?: continue
+                if (!optionsMap.containsKey(fmt)) {
+                    val estSize = if (cand.contentLength > 0L) cand.contentLength + bestAudioM4aSize else 0L
+                    optionsMap[fmt] = VideoQualityOption(
+                        format = fmt,
+                        streamUrl = cand.url,
+                        audioUrl = bestAudioM4aUrl,
+                        sizeBytes = estSize,
+                        containerExt = "mp4",
+                        mimeType = "video/mp4",
+                        isProgressive = false,
+                        codecHint = if (cand.isH264) "h264" else "mp4"
+                    )
+                }
+            }
+        }
+
+        // 3. Add WebM/VP9 adaptive streams (commonly exposes 4K 2160p & 2K 1440p)
+        if (!bestAudioWebmUrl.isNullOrBlank()) {
+            for (cand in preferredWebmAdaptive) {
+                val fmt = mapBucket(cand.resolutionLabel) ?: continue
+                if (!optionsMap.containsKey(fmt)) {
+                    val estSize = if (cand.contentLength > 0L) cand.contentLength + bestAudioWebmSize else 0L
+                    optionsMap[fmt] = VideoQualityOption(
+                        format = fmt,
+                        streamUrl = cand.url,
+                        audioUrl = bestAudioWebmUrl,
+                        sizeBytes = estSize,
+                        containerExt = "webm",
+                        mimeType = "video/webm",
+                        isProgressive = false,
+                        codecHint = "vp9"
+                    )
+                }
+            }
+        }
+
+        // Build final sorted quality list (4K -> 2K -> 1080p -> 720p -> 480p -> 360p -> 240p -> 144p -> Audio)
+        val orderedOptions = buildList {
+            for (fmt in DownloadFormat.allVideoFormats) {
+                optionsMap[fmt]?.let { add(it) }
+            }
+            if (!bestAudioUrl.isNullOrBlank()) {
+                val isM4a = bestAudioM4aUrl != null
+                add(
+                    VideoQualityOption(
+                        format = DownloadFormat.AUDIO_MP3,
+                        streamUrl = bestAudioUrl,
+                        audioUrl = null,
+                        sizeBytes = bestAudioSize.coerceAtLeast((duration * 16_000L)),
+                        containerExt = if (isM4a) "m4a" else "webm",
+                        mimeType = if (isM4a) "audio/mp4" else "audio/webm",
+                        isProgressive = true,
+                        codecHint = if (isM4a) "aac" else "opus"
+                    )
+                )
+            }
+        }
+
+        if (orderedOptions.isEmpty()) {
             return MediaFetchState.Error(
                 title = "Stream Protected",
                 message = "YouTube did not expose a direct unencrypted stream for this video.",
@@ -512,21 +643,19 @@ class YouTubeInnerTubeExtractor(
             )
         }
 
-        val progressive720 = sortedProgressive.firstOrNull { it.height in 481..720 }
-        val hd1080Url = adaptive1080?.url ?: bestProgressive?.url
-        val sd720Url = when {
-            progressive720 != null -> progressive720.url
-            adaptive720 != null -> adaptive720.url
-            else -> bestProgressive?.url ?: adaptive1080?.url
-        }
+        val opt1080 = optionsMap[DownloadFormat.HD_1080]
+        val opt720 = optionsMap[DownloadFormat.SD_720]
+        val bestVideoOpt = DownloadFormat.allVideoFormats.firstNotNullOfOrNull { optionsMap[it] }
 
-        val primarySize = when {
-            adaptive1080 != null && adaptive1080.contentLength > 0L ->
-                adaptive1080.contentLength + bestAudioM4aSize
-            bestProgressive != null && bestProgressive.contentLength > 0L ->
-                bestProgressive.contentLength
-            else -> duration * 380_000L
-        }.coerceAtLeast(350_000L)
+        val adaptive1080Url = opt1080?.takeIf { !it.isProgressive }?.streamUrl
+        val adaptive720Url = opt720?.takeIf { !it.isProgressive }?.streamUrl
+
+        val hd1080Url = opt1080?.streamUrl ?: bestVideoOpt?.streamUrl
+        val sd720Url = opt720?.streamUrl ?: bestProgressive?.url ?: bestVideoOpt?.streamUrl
+
+        val primarySize = (opt1080?.sizeBytes?.takeIf { it > 0L }
+            ?: bestVideoOpt?.sizeBytes?.takeIf { it > 0L }
+            ?: (duration * 380_000L)).coerceAtLeast(350_000L)
 
         return MediaFetchState.Success(
             ReelMetadata(
@@ -548,16 +677,20 @@ class YouTubeInnerTubeExtractor(
                 refererUrl = "https://www.youtube.com/",
                 downloadUserAgent = clientUserAgent,
                 progressiveVideoUrl = bestProgressive?.url,
-                adaptiveVideoUrl1080p = adaptive1080?.url,
-                adaptiveVideoUrl720p = adaptive720?.url,
-                adaptiveAudioUrlM4a = bestAudioM4aUrl
+                adaptiveVideoUrl1080p = adaptive1080Url,
+                adaptiveVideoUrl720p = adaptive720Url,
+                adaptiveAudioUrlM4a = bestAudioM4aUrl,
+                qualityOptions = orderedOptions
             )
         )
     }
 
     private fun estimateBestHeight(meta: ReelMetadata): Int = when {
-        !meta.adaptiveVideoUrl1080p.isNullOrBlank() -> 1080
-        !meta.adaptiveVideoUrl720p.isNullOrBlank() -> 720
+        meta.optionFor(DownloadFormat.UHD_4K) != null -> 2160
+        meta.optionFor(DownloadFormat.QHD_2K) != null -> 1440
+        meta.optionFor(DownloadFormat.HD_1080) != null || !meta.adaptiveVideoUrl1080p.isNullOrBlank() -> 1080
+        meta.optionFor(DownloadFormat.SD_720) != null || !meta.adaptiveVideoUrl720p.isNullOrBlank() -> 720
+        meta.optionFor(DownloadFormat.SD_480) != null -> 480
         !meta.progressiveVideoUrl.isNullOrBlank() -> {
             if (meta.progressiveVideoUrl.contains("itag=22")) 720 else 360
         }

@@ -769,6 +769,13 @@ private fun MediaPreviewCard(
             .testTag("media_preview_card")
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
+            val availableFormats = metadata.availableFormats()
+            val effectiveSelected = when {
+                metadata.isImagePost -> DownloadFormat.IMAGE_JPG
+                selectedFormat in availableFormats -> selectedFormat
+                else -> availableFormats.firstOrNull { !it.isAudio } ?: availableFormats.first()
+            }
+
             Row(modifier = Modifier.fillMaxWidth()) {
                 ReelThumbnail(
                     thumbnailUrl = metadata.thumbnailUrl,
@@ -807,7 +814,7 @@ private fun MediaPreviewCard(
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "Est. ${Formatters.formatBytes(metadata.estimatedSizeBytes(selectedFormat))} • ${Formatters.formatDuration(metadata.durationSeconds)}",
+                        text = "Est. ${Formatters.formatBytes(metadata.estimatedSizeBytes(effectiveSelected))} • ${Formatters.formatDuration(metadata.durationSeconds)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -822,63 +829,69 @@ private fun MediaPreviewCard(
             )
             Spacer(Modifier.height(8.dp))
 
-            val availableFormats = if (metadata.isImagePost) {
-                listOf(DownloadFormat.IMAGE_JPG)
-            } else {
-                DownloadFormat.selectableFormats
-            }
-            val effectiveSelected = if (metadata.isImagePost) DownloadFormat.IMAGE_JPG else selectedFormat
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                availableFormats.forEach { format ->
-                    val isSelected = effectiveSelected == format
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surface
-                        },
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) BrandMagenta else MaterialTheme.colorScheme.outline
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(14.dp))
-                            .clickable { onSelectFormat(format) }
-                            .testTag("format_pill_${format.id}")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                availableFormats.chunked(3).forEach { rowFormats ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Icon(
-                                imageVector = when {
-                                    format.isAudio -> Icons.Rounded.MusicNote
-                                    format.isImage -> Icons.Rounded.Image
-                                    else -> Icons.Rounded.Videocam
+                        rowFormats.forEach { format ->
+                            val isSelected = effectiveSelected == format
+                            val option = metadata.optionFor(format)
+                            val subLabel = Formatters.formatBytes(metadata.estimatedSizeBytes(format)) +
+                                if (option?.containerExt.equals("webm", true)) " • WebM" else ""
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surface
                                 },
-                                contentDescription = null,
-                                tint = if (isSelected) BrandMagenta else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = format.shortLabel,
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = Formatters.formatBytes(metadata.estimatedSizeBytes(format)),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1
-                            )
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) BrandMagenta else MaterialTheme.colorScheme.outline
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable { onSelectFormat(format) }
+                                    .testTag("format_pill_${format.id}")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = when {
+                                            format.isAudio -> Icons.Rounded.MusicNote
+                                            format.isImage -> Icons.Rounded.Image
+                                            else -> Icons.Rounded.Videocam
+                                        },
+                                        contentDescription = null,
+                                        tint = if (isSelected) BrandMagenta else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        text = format.shortLabel,
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = subLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                        // Pad final row with empty weighted spaces so pills stay uniformly sized
+                        repeat(3 - rowFormats.size) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -968,7 +981,7 @@ private fun DownloadQueueItemCard(
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },
-                        maxLines = 1,
+                        maxLines = if (task.status == DownloadStatus.FAILED) 2 else 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }

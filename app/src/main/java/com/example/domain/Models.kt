@@ -17,6 +17,24 @@ enum class DownloadFormat(
     val sizeMultiplier: Float,
     val isImage: Boolean = false
 ) {
+    UHD_4K(
+        id = "UHD_4K",
+        label = "Ultra HD Video (4K 2160p)",
+        shortLabel = "4K 2160p",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 2.6f
+    ),
+    QHD_2K(
+        id = "QHD_2K",
+        label = "Quad HD Video (2K 1440p)",
+        shortLabel = "2K 1440p",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 1.65f
+    ),
     HD_1080(
         id = "HD_1080",
         label = "HD Video (1080p MP4)",
@@ -34,6 +52,42 @@ enum class DownloadFormat(
         mimeType = "video/mp4",
         isAudio = false,
         sizeMultiplier = 0.56f
+    ),
+    SD_480(
+        id = "SD_480",
+        label = "SD Video (480p MP4)",
+        shortLabel = "480p MP4",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 0.34f
+    ),
+    SD_360(
+        id = "SD_360",
+        label = "Saver Video (360p MP4)",
+        shortLabel = "360p MP4",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 0.22f
+    ),
+    LOW_240(
+        id = "LOW_240",
+        label = "Low Data Video (240p MP4)",
+        shortLabel = "240p MP4",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 0.14f
+    ),
+    LOW_144(
+        id = "LOW_144",
+        label = "Minimal Video (144p MP4)",
+        shortLabel = "144p MP4",
+        extension = "mp4",
+        mimeType = "video/mp4",
+        isAudio = false,
+        sizeMultiplier = 0.09f
     ),
     AUDIO_MP3(
         id = "AUDIO_MP3",
@@ -57,6 +111,9 @@ enum class DownloadFormat(
 
     companion object {
         val selectableFormats: List<DownloadFormat> = listOf(HD_1080, SD_720, AUDIO_MP3)
+        val allVideoFormats: List<DownloadFormat> = listOf(
+            UHD_4K, QHD_2K, HD_1080, SD_720, SD_480, SD_360, LOW_240, LOW_144
+        )
 
         fun fromId(id: String): DownloadFormat =
             entries.firstOrNull { it.id == id } ?: HD_1080
@@ -120,6 +177,17 @@ enum class AiToolType(
     }
 }
 
+data class VideoQualityOption(
+    val format: DownloadFormat,
+    val streamUrl: String,
+    val audioUrl: String? = null,
+    val sizeBytes: Long = 0L,
+    val containerExt: String = "mp4",
+    val mimeType: String = "video/mp4",
+    val isProgressive: Boolean = false,
+    val codecHint: String = "h264"
+)
+
 data class ReelMetadata(
     val canonicalUrl: String,
     val originalUrl: String,
@@ -144,30 +212,66 @@ data class ReelMetadata(
     val progressiveVideoUrl: String? = null,
     val adaptiveVideoUrl1080p: String? = null,
     val adaptiveVideoUrl720p: String? = null,
-    val adaptiveAudioUrlM4a: String? = null
+    val adaptiveAudioUrlM4a: String? = null,
+    val qualityOptions: List<VideoQualityOption> = emptyList()
 ) {
-    fun estimatedSizeBytes(format: DownloadFormat): Long =
-        if (isDirectMedia || isImagePost) baseSizeBytes1080p.coerceAtLeast(80_000L)
+    fun optionFor(format: DownloadFormat): VideoQualityOption? =
+        qualityOptions.firstOrNull { it.format == format }
+
+    fun availableFormats(): List<DownloadFormat> = when {
+        isImagePost -> listOf(DownloadFormat.IMAGE_JPG)
+        qualityOptions.isNotEmpty() -> qualityOptions.map { it.format }.distinct()
+        else -> DownloadFormat.selectableFormats
+    }
+
+    fun estimatedSizeBytes(format: DownloadFormat): Long {
+        val exact = optionFor(format)?.sizeBytes ?: 0L
+        if (exact > 0L) return exact
+        return if (isDirectMedia || isImagePost) baseSizeBytes1080p.coerceAtLeast(80_000L)
         else (baseSizeBytes1080p * format.sizeMultiplier).toLong().coerceAtLeast(180_000L)
-
-    fun mediaUrlFor(format: DownloadFormat): String? = when (format) {
-        DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p ?: progressiveVideoUrl ?: imageUrl
-        DownloadFormat.SD_720 -> videoUrl720p ?: videoUrl1080p ?: progressiveVideoUrl ?: imageUrl
-        DownloadFormat.AUDIO_MP3 -> audioUrlMp3 ?: adaptiveAudioUrlM4a ?: progressiveVideoUrl ?: videoUrl720p ?: videoUrl1080p
-        DownloadFormat.IMAGE_JPG -> imageUrl ?: thumbnailUrl
     }
 
-    fun adaptiveVideoUrlFor(format: DownloadFormat): String? = when (format) {
-        DownloadFormat.HD_1080 -> adaptiveVideoUrl1080p ?: adaptiveVideoUrl720p
-        DownloadFormat.SD_720 -> adaptiveVideoUrl720p ?: adaptiveVideoUrl1080p
-        else -> null
+    fun mediaUrlFor(format: DownloadFormat): String? {
+        optionFor(format)?.streamUrl?.takeIf { it.isNotBlank() }?.let { return it }
+        return when (format) {
+            DownloadFormat.UHD_4K, DownloadFormat.QHD_2K, DownloadFormat.HD_1080 ->
+                videoUrl1080p ?: videoUrl720p ?: progressiveVideoUrl ?: imageUrl
+            DownloadFormat.SD_720, DownloadFormat.SD_480, DownloadFormat.SD_360,
+            DownloadFormat.LOW_240, DownloadFormat.LOW_144 ->
+                videoUrl720p ?: progressiveVideoUrl ?: videoUrl1080p ?: imageUrl
+            DownloadFormat.AUDIO_MP3 ->
+                audioUrlMp3 ?: adaptiveAudioUrlM4a ?: progressiveVideoUrl ?: videoUrl720p ?: videoUrl1080p
+            DownloadFormat.IMAGE_JPG ->
+                imageUrl ?: thumbnailUrl
+        }
     }
 
-    fun needsAdaptiveMux(format: DownloadFormat): Boolean =
-        !format.isAudio && !format.isImage &&
-            !adaptiveVideoUrlFor(format).isNullOrBlank() &&
+    fun adaptiveVideoUrlFor(format: DownloadFormat): String? {
+        optionFor(format)?.let { opt ->
+            return if (!opt.isProgressive && !opt.audioUrl.isNullOrBlank()) opt.streamUrl else null
+        }
+        return when (format) {
+            DownloadFormat.UHD_4K, DownloadFormat.QHD_2K, DownloadFormat.HD_1080 ->
+                adaptiveVideoUrl1080p ?: adaptiveVideoUrl720p
+            DownloadFormat.SD_720, DownloadFormat.SD_480, DownloadFormat.SD_360,
+            DownloadFormat.LOW_240, DownloadFormat.LOW_144 ->
+                adaptiveVideoUrl720p ?: adaptiveVideoUrl1080p
+            else -> null
+        }
+    }
+
+    fun adaptiveAudioUrlFor(format: DownloadFormat): String? =
+        optionFor(format)?.audioUrl ?: adaptiveAudioUrlM4a
+
+    fun needsAdaptiveMux(format: DownloadFormat): Boolean {
+        if (format.isAudio || format.isImage) return false
+        optionFor(format)?.let { opt ->
+            return !opt.isProgressive && !opt.audioUrl.isNullOrBlank()
+        }
+        return !adaptiveVideoUrlFor(format).isNullOrBlank() &&
             !adaptiveAudioUrlM4a.isNullOrBlank() &&
             adaptiveVideoUrlFor(format) == mediaUrlFor(format)
+    }
 }
 
 data class DownloadTask(

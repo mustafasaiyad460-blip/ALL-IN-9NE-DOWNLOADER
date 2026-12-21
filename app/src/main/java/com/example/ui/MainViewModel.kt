@@ -413,7 +413,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestDownload(metadata: ReelMetadata, format: DownloadFormat = _selectedFormat.value) {
-        val effectiveFormat = if (metadata.isImagePost) DownloadFormat.IMAGE_JPG else format
+        val available = metadata.availableFormats()
+        val effectiveFormat = when {
+            metadata.isImagePost -> DownloadFormat.IMAGE_JPG
+            format in available -> format
+            else -> available.firstOrNull { !it.isAudio } ?: available.firstOrNull() ?: format
+        }
         viewModelScope.launch {
             val existing = repository.findDuplicateByUrl(metadata.canonicalUrl)
             if (existing != null) {
