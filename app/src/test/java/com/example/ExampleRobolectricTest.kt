@@ -155,4 +155,63 @@ class ExampleRobolectricTest {
     assertTrue(res is MediaFetchState.Error)
     assertTrue((res as MediaFetchState.Error).canOpenWebExtractor)
   }
+
+  @Test
+  fun `selects H264 adaptive 1080p and M4A audio for native muxing`() {
+    val fetcher = MediaFetcherRepository()
+    val adaptiveJson = """
+      {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "Adaptive 1080p Test", "author": "Creator", "lengthSeconds": "90"},
+        "streamingData": {
+          "formats": [
+            {"height": 360, "mimeType": "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"", "url": "https://cdn.example/360.mp4", "contentLength": "3000000"}
+          ],
+          "adaptiveFormats": [
+            {"height": 1080, "mimeType": "video/mp4; codecs=\"avc1.640028\"", "bitrate": 4000000, "url": "https://cdn.example/1080_video.mp4", "contentLength": "25000000"},
+            {"height": 720, "mimeType": "video/mp4; codecs=\"avc1.4d401f\"", "bitrate": 2200000, "url": "https://cdn.example/720_video.mp4", "contentLength": "14000000"},
+            {"mimeType": "audio/mp4; codecs=\"mp4a.40.2\"", "bitrate": 128000, "url": "https://cdn.example/audio.m4a", "contentLength": "1400000"}
+          ]
+        }
+      }
+    """.trimIndent()
+    val res = fetcher.parseYouTubePlayerResponse(
+      playerJson = adaptiveJson,
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      videoId = "u-KZg2Wx1jQ",
+      isShort = false
+    )
+    assertTrue(res is MediaFetchState.Success)
+    val meta = (res as MediaFetchState.Success).metadata
+    assertEquals("https://cdn.example/1080_video.mp4", meta.adaptiveVideoUrl1080p)
+    assertEquals("https://cdn.example/720_video.mp4", meta.adaptiveVideoUrl720p)
+    assertEquals("https://cdn.example/audio.m4a", meta.adaptiveAudioUrlM4a)
+    assertEquals("https://cdn.example/360.mp4", meta.progressiveVideoUrl)
+    assertTrue(meta.needsAdaptiveMux(com.example.domain.DownloadFormat.HD_1080))
+    assertTrue(meta.needsAdaptiveMux(com.example.domain.DownloadFormat.SD_720))
+    assertEquals(
+      "https://cdn.example/audio.m4a",
+      meta.mediaUrlFor(com.example.domain.DownloadFormat.AUDIO_MP3)
+    )
+  }
+
+  @Test
+  fun `reports clear error when YouTube playabilityStatus is restricted`() {
+    val fetcher = MediaFetcherRepository()
+    val restrictedJson = """
+      {
+        "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm your age"}
+      }
+    """.trimIndent()
+    val res = fetcher.parseYouTubePlayerResponse(
+      playerJson = restrictedJson,
+      canonicalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      originalUrl = "https://www.youtube.com/watch?v=u-KZg2Wx1jQ",
+      videoId = "u-KZg2Wx1jQ",
+      isShort = false
+    )
+    assertTrue(res is MediaFetchState.Error)
+    assertTrue((res as MediaFetchState.Error).message.contains("age", ignoreCase = true))
+  }
 }

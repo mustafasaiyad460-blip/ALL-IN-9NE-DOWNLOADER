@@ -38,10 +38,13 @@ object SystemDownloadHelper {
         title: String,
         shortcode: String,
         format: DownloadFormat,
-        refererUrl: String? = null
+        refererUrl: String? = null,
+        userAgent: String? = null
     ): Long {
         val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
         val fileName = buildSafeFileName(title, shortcode, format.extension)
+        val effectiveUa = userAgent?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         val request = DownloadManager.Request(Uri.parse(streamUrl))
             .setTitle(title.ifBlank { fileName })
             .setDescription("Downloading ${format.shortLabel} to $SUBFOLDER_NAME")
@@ -49,10 +52,7 @@ object SystemDownloadHelper {
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setAllowedOverMetered(true)
             .setAllowedOverRoaming(true)
-            .addRequestHeader(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            )
+            .addRequestHeader("User-Agent", effectiveUa)
             .addRequestHeader("Accept", "*/*")
 
         if (!refererUrl.isNullOrBlank()) {

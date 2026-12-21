@@ -25,7 +25,9 @@ object GallerySaver {
         context: Context,
         sourceFile: File,
         displayTitle: String,
-        format: DownloadFormat
+        format: DownloadFormat,
+        extensionOverride: String? = null,
+        mimeTypeOverride: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         if (!sourceFile.exists() || sourceFile.length() == 0L) {
             return@withContext Result.failure(
@@ -33,19 +35,21 @@ object GallerySaver {
             )
         }
 
+        val effectiveExt = extensionOverride?.takeIf { it.isNotBlank() } ?: format.extension
+        val effectiveMime = mimeTypeOverride?.takeIf { it.isNotBlank() } ?: format.mimeType
         val cleanBase = displayTitle
             .replace(Regex("[^A-Za-z0-9 _-]"), "")
             .trim()
             .replace(Regex("\\s+"), "_")
             .take(48)
             .ifBlank { "Reel_${System.currentTimeMillis()}" }
-        val fileName = "${cleanBase}_${System.currentTimeMillis() % 10000}.${format.extension}"
+        val fileName = "${cleanBase}_${System.currentTimeMillis() % 10000}.$effectiveExt"
 
         return@withContext try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                saveViaMediaStoreApi29(context, sourceFile, fileName, format)
+                saveViaMediaStoreApi29(context, sourceFile, fileName, format, effectiveMime)
             } else {
-                saveViaLegacyDirectory(context, sourceFile, fileName, format)
+                saveViaLegacyDirectory(context, sourceFile, fileName, format, effectiveMime)
             }
         } catch (e: SecurityException) {
             Result.failure(IllegalStateException("Storage permission denied on this device version."))
@@ -144,7 +148,8 @@ object GallerySaver {
         context: Context,
         sourceFile: File,
         fileName: String,
-        format: DownloadFormat
+        format: DownloadFormat,
+        mimeType: String = format.mimeType
     ): Result<String> {
         val resolver = context.contentResolver
         val isAudio = format.isAudio
@@ -162,7 +167,7 @@ object GallerySaver {
 
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-            put(MediaStore.MediaColumns.MIME_TYPE, format.mimeType)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
@@ -200,7 +205,8 @@ object GallerySaver {
         context: Context,
         sourceFile: File,
         fileName: String,
-        format: DownloadFormat
+        format: DownloadFormat,
+        mimeType: String = format.mimeType
     ): Result<String> {
         val baseDir = Environment.getExternalStoragePublicDirectory(
             when {
@@ -216,7 +222,7 @@ object GallerySaver {
         MediaScannerConnection.scanFile(
             context,
             arrayOf(targetFile.absolutePath),
-            arrayOf(format.mimeType),
+            arrayOf(mimeType),
             null
         )
         return Result.success(Uri.fromFile(targetFile).toString())

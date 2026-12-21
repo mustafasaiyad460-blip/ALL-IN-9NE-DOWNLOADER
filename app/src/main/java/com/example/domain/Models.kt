@@ -139,18 +139,35 @@ data class ReelMetadata(
     val isDirectMedia: Boolean = false,
     val isImagePost: Boolean = false,
     val imageUrl: String? = null,
-    val refererUrl: String? = null
+    val refererUrl: String? = null,
+    val downloadUserAgent: String? = null,
+    val progressiveVideoUrl: String? = null,
+    val adaptiveVideoUrl1080p: String? = null,
+    val adaptiveVideoUrl720p: String? = null,
+    val adaptiveAudioUrlM4a: String? = null
 ) {
     fun estimatedSizeBytes(format: DownloadFormat): Long =
         if (isDirectMedia || isImagePost) baseSizeBytes1080p.coerceAtLeast(80_000L)
         else (baseSizeBytes1080p * format.sizeMultiplier).toLong().coerceAtLeast(180_000L)
 
     fun mediaUrlFor(format: DownloadFormat): String? = when (format) {
-        DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p ?: imageUrl
-        DownloadFormat.SD_720 -> videoUrl720p ?: videoUrl1080p ?: imageUrl
-        DownloadFormat.AUDIO_MP3 -> audioUrlMp3 ?: videoUrl720p ?: videoUrl1080p
+        DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p ?: progressiveVideoUrl ?: imageUrl
+        DownloadFormat.SD_720 -> videoUrl720p ?: videoUrl1080p ?: progressiveVideoUrl ?: imageUrl
+        DownloadFormat.AUDIO_MP3 -> audioUrlMp3 ?: adaptiveAudioUrlM4a ?: progressiveVideoUrl ?: videoUrl720p ?: videoUrl1080p
         DownloadFormat.IMAGE_JPG -> imageUrl ?: thumbnailUrl
     }
+
+    fun adaptiveVideoUrlFor(format: DownloadFormat): String? = when (format) {
+        DownloadFormat.HD_1080 -> adaptiveVideoUrl1080p ?: adaptiveVideoUrl720p
+        DownloadFormat.SD_720 -> adaptiveVideoUrl720p ?: adaptiveVideoUrl1080p
+        else -> null
+    }
+
+    fun needsAdaptiveMux(format: DownloadFormat): Boolean =
+        !format.isAudio && !format.isImage &&
+            !adaptiveVideoUrlFor(format).isNullOrBlank() &&
+            !adaptiveAudioUrlM4a.isNullOrBlank() &&
+            adaptiveVideoUrlFor(format) == mediaUrlFor(format)
 }
 
 data class DownloadTask(

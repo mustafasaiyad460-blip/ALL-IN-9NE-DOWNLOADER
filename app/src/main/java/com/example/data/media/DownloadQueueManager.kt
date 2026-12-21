@@ -152,14 +152,34 @@ class DownloadQueueManager(
                 throw IllegalStateException("Unsupported video URL scheme.")
             }
 
-            // Primary real pipeline: Android DownloadManager (notification + Downloads/AllInOneDownload + MediaStore Gallery copy).
-            // Fallback real pipeline: OkHttp direct streaming + GallerySaver (if DownloadManager rejects the CDN or throws).
-            val savedEntity = try {
-                runSystemDownloadManager(task, streamUrl)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                runRealHttpDownloadWithRetry(task, streamUrl)
+            val isGoogleVideoStream = streamUrl.contains("googlevideo.com", ignoreCase = true)
+            val savedEntity = when {
+                task.metadata.needsAdaptiveMux(task.format) -> {
+                    try {
+                        runAdaptiveMuxedDownload(task)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        val fallbackUrl = task.metadata.progressiveVideoUrl
+                            ?: throw IllegalStateException("Could not merge high-quality YouTube video & audio streams.")
+                        runRealHttpDownloadWithRetry(task, fallbackUrl)
+                    }
+                }
+                isGoogleVideoStream -> {
+                    // Use OkHttp directly for googlevideo.com so client-matched User-Agent is guaranteed
+                    runRealHttpDownloadWithRetry(task, streamUrl)
+                }
+                else -> {
+                    // Primary real pipeline: Android DownloadManager (notification + Downloads/AllInOneDownload + MediaStore Gallery copy).
+                    // Fallback real pipeline: OkHttp direct streaming + GallerySaver (if DownloadManager rejects the CDN or throws).
+                    try {
+                        runSystemDownloadManager(task, streamUrl)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        runRealHttpDownloadWithRetry(task, streamUrl)
+                    }
+                }
             }
 
             val insertedId = repository.saveReel(savedEntity)
@@ -212,7 +232,8 @@ class DownloadQueueManager(
             title = task.metadata.title,
             shortcode = task.metadata.shortcode,
             format = task.format,
-            refererUrl = task.metadata.refererUrl
+            refererUrl = task.metadata.refererUrl,
+            userAgent = task.metadata.downloadUserAgent
         )
         activeSystemDownloadIds[task.id] = downloadId
 
@@ -327,25 +348,108 @@ class DownloadQueueManager(
         throw lastError ?: IllegalStateException("Download failed after retry.")
     }
 
-    private suspend fun runRealHttpDownload(
-        task: DownloadTask,
-        streamUrl: String
-    ): SavedReelEntity = withContext(Dispatchers.IO) {
-        val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
-        val safeName = SystemDownloadHelper.buildSafeFileName(
-            task.metadata.title,
-            task.metadata.shortcode,
-            task.format.extension
-        )
-        val targetFile = File(downloadsDir, safeName)
+    private suspend fun runAdaptiveMuxedDownload(task: DownloadTask): SavedReelEntity =
+        withContext(Dispatchers.IO) {
+            val videoUrl = task.metadata.adaptiveVideoUrlFor(task.format)
+                ?: throw IllegalStateException("Adaptive video URL missing.")
+            val audioUrl = task.metadata.adaptiveAudioUrlM4a
+                ?: throw IllegalStateException("Adaptive audio URL missing.")
 
+            val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
+            val tempDir = File(context.cacheDir, "mux_tmp").apply { mkdirs() }
+            val token = "${task.metadata.shortcode}_${System.currentTimeMillis() % 100000}"
+            val tempVideo = File(tempDir, "${token}_video.mp4")
+            val tempAudio = File(tempDir, "${token}_audio.m4a")
+            val safeName = SystemDownloadHelper.buildSafeFileName(
+                task.metadata.title,
+                task.metadata.shortcode,
+                "mp4"
+            )
+            val outputFile = File(downloadsDir, safeName)
+
+            try {
+                // Phase 1: Download adaptive H.264 video (0% -> 76%)
+                streamUrlToFile(
+                    task = task,
+                    streamUrl = videoUrl,
+                    targetFile = tempVideo,
+                    progressStart = 0f,
+                    progressEnd = 0.76f
+                )
+                // Phase 2: Download adaptive AAC audio (76% -> 94%)
+                streamUrlToFile(
+                    task = task,
+                    streamUrl = audioUrl,
+                    targetFile = tempAudio,
+                    progressStart = 0.76f,
+                    progressEnd = 0.94f
+                )
+                // Phase 3: Lossless native MP4 mux (94% -> 99%)
+                updateTask(task.id) {
+                    it.copy(progress = 0.96f, speedBytesPerSec = 0L)
+                }
+                val muxed = MediaMuxerHelper.muxVideoAndAudio(tempVideo, tempAudio, outputFile)
+                if (!muxed) {
+                    throw IllegalStateException("Failed to merge video and audio tracks on device.")
+                }
+
+                var exportedGalleryUri: String? = null
+                if (autoSaveToGalleryProvider()) {
+                    GallerySaver.saveToGallery(
+                        context = context,
+                        sourceFile = outputFile,
+                        displayTitle = task.metadata.title,
+                        format = task.format,
+                        extensionOverride = "mp4",
+                        mimeTypeOverride = "video/mp4"
+                    ).onSuccess { uri ->
+                        exportedGalleryUri = uri
+                    }.onFailure { err ->
+                        onGallerySaved(
+                            task.metadata.title,
+                            false,
+                            err.localizedMessage ?: "Saved in app library (Gallery export skipped)"
+                        )
+                    }
+                }
+
+                SavedReelEntity(
+                    canonicalUrl = task.metadata.canonicalUrl,
+                    originalUrl = task.metadata.originalUrl,
+                    shortcode = task.metadata.shortcode,
+                    title = task.metadata.title,
+                    creatorHandle = task.metadata.creatorHandle,
+                    caption = task.metadata.caption,
+                    durationSeconds = task.metadata.durationSeconds,
+                    formatId = task.format.id,
+                    fileSizeBytes = outputFile.length(),
+                    localFilePath = outputFile.absolutePath,
+                    galleryUri = exportedGalleryUri,
+                    thumbnailUrl = task.metadata.thumbnailUrl,
+                    thumbnailResName = task.metadata.thumbnailResName,
+                    isDemo = false,
+                    categoryTag = task.metadata.suggestedCategory ?: "Uncategorized",
+                    downloadedAt = System.currentTimeMillis()
+                )
+            } finally {
+                runCatching { tempVideo.delete() }
+                runCatching { tempAudio.delete() }
+            }
+        }
+
+    private fun streamUrlToFile(
+        task: DownloadTask,
+        streamUrl: String,
+        targetFile: File,
+        progressStart: Float,
+        progressEnd: Float
+    ): Long {
+        val effectiveUa = task.metadata.downloadUserAgent?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         val requestBuilder = Request.Builder()
             .url(streamUrl)
             .header("Accept", "*/*")
-            .header(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-            )
+            .header("User-Agent", effectiveUa)
             .get()
         if (!task.metadata.refererUrl.isNullOrBlank()) {
             requestBuilder.header("Referer", task.metadata.refererUrl)
@@ -358,7 +462,7 @@ class DownloadQueueManager(
             val body = response.body ?: throw IllegalStateException("Empty response body from media server.")
             val contentType = body.contentType()?.toString().orEmpty()
             if (contentType.contains("text/html", ignoreCase = true)) {
-                throw IllegalStateException("Server returned a web page instead of a video file. Open it in the Browser Extractor.")
+                throw IllegalStateException("Server returned a web page instead of a media file.")
             }
             val contentLength = body.contentLength().takeIf { it > 0L }
                 ?: task.metadata.estimatedSizeBytes(task.format)
@@ -381,10 +485,11 @@ class DownloadQueueManager(
                         val elapsed = now - lastTick
                         if (elapsed >= 150L) {
                             val speed = (windowBytes * 1000L) / elapsed.coerceAtLeast(1L)
-                            val progress = (downloaded.toFloat() / contentLength.toFloat()).coerceIn(0f, 0.98f)
+                            val frac = (downloaded.toFloat() / contentLength.toFloat()).coerceIn(0f, 1f)
+                            val scaled = progressStart + (progressEnd - progressStart) * frac
                             updateTask(task.id) {
                                 it.copy(
-                                    progress = progress,
+                                    progress = scaled.coerceIn(0f, 0.98f),
                                     bytesDownloaded = downloaded,
                                     totalBytes = contentLength.coerceAtLeast(downloaded),
                                     speedBytesPerSec = speed
@@ -400,46 +505,77 @@ class DownloadQueueManager(
 
             if (downloaded < 1024L) {
                 targetFile.delete()
-                throw IllegalStateException("Downloaded file was too small to be a valid video.")
+                throw IllegalStateException("Downloaded file was too small to be a valid media stream.")
             }
-
-            var exportedGalleryUri: String? = null
-            if (autoSaveToGalleryProvider()) {
-                GallerySaver.saveToGallery(
-                    context = context,
-                    sourceFile = targetFile,
-                    displayTitle = task.metadata.title,
-                    format = task.format
-                ).onSuccess { uri ->
-                    exportedGalleryUri = uri
-                }.onFailure { err ->
-                    onGallerySaved(
-                        task.metadata.title,
-                        false,
-                        err.localizedMessage ?: "Saved in app library (Gallery export skipped)"
-                    )
-                }
-            }
-
-            SavedReelEntity(
-                canonicalUrl = task.metadata.canonicalUrl,
-                originalUrl = task.metadata.originalUrl,
-                shortcode = task.metadata.shortcode,
-                title = task.metadata.title,
-                creatorHandle = task.metadata.creatorHandle,
-                caption = task.metadata.caption,
-                durationSeconds = task.metadata.durationSeconds,
-                formatId = task.format.id,
-                fileSizeBytes = targetFile.length().coerceAtLeast(downloaded),
-                localFilePath = targetFile.absolutePath,
-                galleryUri = exportedGalleryUri,
-                thumbnailUrl = task.metadata.thumbnailUrl,
-                thumbnailResName = task.metadata.thumbnailResName,
-                isDemo = false,
-                categoryTag = task.metadata.suggestedCategory ?: "Uncategorized",
-                downloadedAt = System.currentTimeMillis()
-            )
+            return downloaded
         }
+    }
+
+    private suspend fun runRealHttpDownload(
+        task: DownloadTask,
+        streamUrl: String
+    ): SavedReelEntity = withContext(Dispatchers.IO) {
+        val downloadsDir = File(context.filesDir, "downloads").apply { mkdirs() }
+        val isM4aAudio = task.format.isAudio &&
+            (streamUrl.contains("mime=audio%2fmp4", true) ||
+                streamUrl.contains("mime=audio/mp4", true) ||
+                streamUrl.contains(".m4a", true))
+        val effectiveExt = if (isM4aAudio) "m4a" else task.format.extension
+        val effectiveMime = if (isM4aAudio) "audio/mp4" else task.format.mimeType
+
+        val safeName = SystemDownloadHelper.buildSafeFileName(
+            task.metadata.title,
+            task.metadata.shortcode,
+            effectiveExt
+        )
+        val targetFile = File(downloadsDir, safeName)
+
+        val downloaded = streamUrlToFile(
+            task = task,
+            streamUrl = streamUrl,
+            targetFile = targetFile,
+            progressStart = 0f,
+            progressEnd = 0.96f
+        )
+
+        var exportedGalleryUri: String? = null
+        if (autoSaveToGalleryProvider()) {
+            GallerySaver.saveToGallery(
+                context = context,
+                sourceFile = targetFile,
+                displayTitle = task.metadata.title,
+                format = task.format,
+                extensionOverride = effectiveExt,
+                mimeTypeOverride = effectiveMime
+            ).onSuccess { uri ->
+                exportedGalleryUri = uri
+            }.onFailure { err ->
+                onGallerySaved(
+                    task.metadata.title,
+                    false,
+                    err.localizedMessage ?: "Saved in app library (Gallery export skipped)"
+                )
+            }
+        }
+
+        SavedReelEntity(
+            canonicalUrl = task.metadata.canonicalUrl,
+            originalUrl = task.metadata.originalUrl,
+            shortcode = task.metadata.shortcode,
+            title = task.metadata.title,
+            creatorHandle = task.metadata.creatorHandle,
+            caption = task.metadata.caption,
+            durationSeconds = task.metadata.durationSeconds,
+            formatId = task.format.id,
+            fileSizeBytes = targetFile.length().coerceAtLeast(downloaded),
+            localFilePath = targetFile.absolutePath,
+            galleryUri = exportedGalleryUri,
+            thumbnailUrl = task.metadata.thumbnailUrl,
+            thumbnailResName = task.metadata.thumbnailResName,
+            isDemo = false,
+            categoryTag = task.metadata.suggestedCategory ?: "Uncategorized",
+            downloadedAt = System.currentTimeMillis()
+        )
     }
 
     private fun updateTask(taskId: String, transform: (DownloadTask) -> DownloadTask) {
