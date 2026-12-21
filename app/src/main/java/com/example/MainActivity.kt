@@ -64,6 +64,7 @@ import com.example.domain.DownloadStatus
 import com.example.domain.ReelMetadata
 import com.example.ui.MainViewModel
 import com.example.ui.components.ReelPlayerDialog
+import com.example.ui.components.SilentWebExtractor
 import com.example.ui.components.WebViewMediaSnifferDialog
 import com.example.ui.screens.AiToolsScreen
 import com.example.ui.screens.ApiKeyGateScreen
@@ -149,6 +150,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     val isVerifyingGateKey by viewModel.isVerifyingGateKey.collectAsStateWithLifecycle()
     val gateError by viewModel.gateError.collectAsStateWithLifecycle()
     val webExtractorUrl by viewModel.webExtractorUrl.collectAsStateWithLifecycle()
+    val silentExtractUrl by viewModel.silentExtractUrl.collectAsStateWithLifecycle()
 
     var pendingPermissionDownload by remember { mutableStateOf<Pair<ReelMetadata, Boolean>?>(null) }
 
@@ -230,6 +232,12 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
     LaunchedEffect(Unit) {
         viewModel.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.autoDownloadEvents.collect { metadata ->
+            startDownloadWithPermissions(metadata, fromWebExtractor = false)
         }
     }
 
@@ -348,6 +356,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onSelectFormat = viewModel::selectFormat,
                                 onDownloadClick = { startDownloadWithPermissions(it, fromWebExtractor = false) },
                                 onRetryFetch = { viewModel.fetchPreview() },
+                                onToggleAutoDownload = viewModel::setAutoDownloadOnPaste,
                                 onOpenWebExtractor = { viewModel.openWebExtractor(it) },
                                 onOpenBackendSettings = viewModel::openBackendSettings,
                                 onCancelTask = viewModel::cancelTask,
@@ -422,6 +431,7 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
                                 onSetDarkMode = viewModel::setDarkMode,
                                 onSetDefaultQuality = viewModel::setDefaultQuality,
                                 onSetAutoPaste = viewModel::setAutoPasteClipboard,
+                                onSetAutoDownload = viewModel::setAutoDownloadOnPaste,
                                 onSetAutoSaveToGallery = viewModel::setAutoSaveToGallery,
                                 onSetDemoMode = viewModel::setDemoModeEnabled,
                                 onSaveBackendUrl = viewModel::saveBackendBaseUrl,
@@ -446,7 +456,16 @@ private fun AllInOneDownloadApp(viewModel: MainViewModel) {
         )
     }
 
-    // Built-in Fallback WebView Media Sniffer Dialog
+    // Silent background in-app WebView extractor (no popup, runs while user stays on Home!)
+    silentExtractUrl?.let { silentUrl ->
+        SilentWebExtractor(
+            targetUrl = silentUrl,
+            onExtracted = viewModel::onSilentExtractionSuccess,
+            onFailed = viewModel::onSilentExtractionFailed
+        )
+    }
+
+    // Built-in Fallback WebView Media Sniffer Dialog (only when user taps or story needs sign-in)
     webExtractorUrl?.let { targetUrl ->
         WebViewMediaSnifferDialog(
             initialUrl = targetUrl,

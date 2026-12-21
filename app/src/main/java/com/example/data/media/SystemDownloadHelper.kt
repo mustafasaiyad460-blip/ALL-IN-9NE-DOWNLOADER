@@ -59,10 +59,10 @@ object SystemDownloadHelper {
             request.addRequestHeader("Referer", refererUrl)
         }
 
-        val targetDirType = if (format.isAudio) {
-            Environment.DIRECTORY_MUSIC
-        } else {
-            Environment.DIRECTORY_DOWNLOADS
+        val targetDirType = when {
+            format.isAudio -> Environment.DIRECTORY_MUSIC
+            format.isImage -> Environment.DIRECTORY_PICTURES
+            else -> Environment.DIRECTORY_DOWNLOADS
         }
         request.setDestinationInExternalPublicDir(targetDirType, "$SUBFOLDER_NAME/$fileName")
         @Suppress("DEPRECATION")

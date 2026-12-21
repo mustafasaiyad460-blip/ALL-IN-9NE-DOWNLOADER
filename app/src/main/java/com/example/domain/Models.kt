@@ -14,7 +14,8 @@ enum class DownloadFormat(
     val extension: String,
     val mimeType: String,
     val isAudio: Boolean,
-    val sizeMultiplier: Float
+    val sizeMultiplier: Float,
+    val isImage: Boolean = false
 ) {
     HD_1080(
         id = "HD_1080",
@@ -42,9 +43,21 @@ enum class DownloadFormat(
         mimeType = "audio/mpeg",
         isAudio = true,
         sizeMultiplier = 0.14f
+    ),
+    IMAGE_JPG(
+        id = "IMAGE_JPG",
+        label = "HD Photo (JPG)",
+        shortLabel = "HD Photo",
+        extension = "jpg",
+        mimeType = "image/jpeg",
+        isAudio = false,
+        sizeMultiplier = 0.25f,
+        isImage = true
     );
 
     companion object {
+        val selectableFormats: List<DownloadFormat> = listOf(HD_1080, SD_720, AUDIO_MP3)
+
         fun fromId(id: String): DownloadFormat =
             entries.firstOrNull { it.id == id } ?: HD_1080
     }
@@ -124,16 +137,19 @@ data class ReelMetadata(
     val suggestedCategory: String? = null,
     val isDemo: Boolean = false,
     val isDirectMedia: Boolean = false,
+    val isImagePost: Boolean = false,
+    val imageUrl: String? = null,
     val refererUrl: String? = null
 ) {
     fun estimatedSizeBytes(format: DownloadFormat): Long =
-        if (isDirectMedia) baseSizeBytes1080p.coerceAtLeast(180_000L)
+        if (isDirectMedia || isImagePost) baseSizeBytes1080p.coerceAtLeast(80_000L)
         else (baseSizeBytes1080p * format.sizeMultiplier).toLong().coerceAtLeast(180_000L)
 
     fun mediaUrlFor(format: DownloadFormat): String? = when (format) {
-        DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p
-        DownloadFormat.SD_720 -> videoUrl720p ?: videoUrl1080p
+        DownloadFormat.HD_1080 -> videoUrl1080p ?: videoUrl720p ?: imageUrl
+        DownloadFormat.SD_720 -> videoUrl720p ?: videoUrl1080p ?: imageUrl
         DownloadFormat.AUDIO_MP3 -> audioUrlMp3 ?: videoUrl720p ?: videoUrl1080p
+        DownloadFormat.IMAGE_JPG -> imageUrl ?: thumbnailUrl
     }
 }
 
@@ -159,6 +175,8 @@ data class UrlValidationResult(
     val removedParams: List<String> = emptyList(),
     val isDirectMedia: Boolean = false,
     val isWebPage: Boolean = false,
+    val contentKind: String = "reel",
+    val storyUsername: String? = null,
     val errorMessage: String? = null
 )
 
@@ -219,6 +237,7 @@ data class AppSettings(
     val isDarkMode: Boolean = true,
     val defaultQuality: DownloadFormat = DownloadFormat.HD_1080,
     val autoPasteClipboard: Boolean = true,
+    val autoDownloadOnPaste: Boolean = true,
     val autoSaveToGallery: Boolean = true,
     val demoModeEnabled: Boolean = false,
     val backendBaseUrl: String = ""

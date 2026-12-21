@@ -29,9 +29,22 @@ object InstagramUrlParser {
         "s"
     )
 
-    private val DIRECT_MEDIA_EXTENSIONS = setOf("mp4", "m4v", "webm", "mov", "mp3", "m4a", "wav")
+    private val DIRECT_VIDEO_EXTENSIONS = setOf("mp4", "m4v", "webm", "mov")
+    private val DIRECT_AUDIO_EXTENSIONS = setOf("mp3", "m4a", "wav")
+    private val DIRECT_IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp")
+    private val DIRECT_MEDIA_EXTENSIONS = DIRECT_VIDEO_EXTENSIONS + DIRECT_AUDIO_EXTENSIONS + DIRECT_IMAGE_EXTENSIONS
 
-    private val REEL_PATH_REGEX = Regex("^/(reel|reels|p|tv|share/reel)/([A-Za-z0-9_-]{5,32})/?.*$")
+    // Matches /reel/ID, /reels/ID, /p/ID, /tv/ID, /share/reel/ID, /share/r/ID, /share/p/ID, /s/ID
+    private val REEL_PATH_REGEX =
+        Regex("^/(reel|reels|p|tv|s|share/reel|share/r|share/p|share/s)/([A-Za-z0-9_-]{4,64})/?.*$")
+
+    // Matches /stories/<username>/<storyId>/ or /stories/<username>/
+    private val STORY_PATH_REGEX =
+        Regex("^/stories/([A-Za-z0-9._]{1,40})(?:/([0-9A-Za-z_-]{4,40}))?/?.*$")
+
+    // Matches /<username>/reel/<id>/ or /<username>/p/<id>/
+    private val USER_SCOPED_POST_REGEX =
+        Regex("^/([A-Za-z0-9._]{1,40})/(reel|reels|p|tv)/([A-Za-z0-9_-]{4,64})/?.*$")
 
     fun isDirectMediaUrl(url: String): Boolean {
         return runCatching {
@@ -44,12 +57,24 @@ object InstagramUrlParser {
         }.getOrDefault(false)
     }
 
+    fun isDirectImageUrl(url: String): Boolean {
+        return runCatching {
+            val path = URI(url.trim()).rawPath?.lowercase() ?: return false
+            path.substringAfterLast('.', "") in DIRECT_IMAGE_EXTENSIONS
+        }.getOrDefault(false)
+    }
+
+    fun isInstagramHost(host: String?): Boolean {
+        val h = host?.lowercase()?.trim() ?: return false
+        return h in ALLOWED_HOSTS
+    }
+
     fun validateAndClean(rawInput: String): UrlValidationResult {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
             return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Paste an Instagram Reel or direct HD video (.mp4 / .mp3) URL."
+                errorMessage = "Paste an Instagram Reel, Post, Story, or direct video (.mp4 / .mp3) URL."
             )
         }
 
@@ -57,8 +82,10 @@ object InstagramUrlParser {
         val urlCandidate = Regex("https?://[^\\s]+", RegexOption.IGNORE_CASE)
             .find(trimmed)
             ?.value
+            ?.trimEnd('.', ',', ';', ')', ']')
             ?: if (trimmed.startsWith("instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("www.instagram.com", ignoreCase = true) ||
+                trimmed.startsWith("m.instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("instagr.am", ignoreCase = true)
             ) {
                 "https://$trimmed"
@@ -86,21 +113,20 @@ object InstagramUrlParser {
         val host = uri.host?.lowercase() ?: ""
         val path = uri.rawPath ?: ""
 
-        // Allow direct public media URLs (.mp4, .mp3, .webm, etc.) so real HD downloads work straight to Gallery
+        // Direct media files (.mp4, .mp3, .jpg, etc.) download instantly without extraction
         if (isDirectMediaUrl(urlCandidate)) {
-            val filename = path.substringAfterLast('/').substringBefore('?').ifBlank { "media_${urlCandidate.hashCode()}" }
+            val filename = path.substringAfterLast('/').substringBefore('?').ifBlank { "media_${urlCandidate.hashCode().toUInt()}" }
             val cleanId = filename.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9_-]"), "_").take(24)
             return UrlValidationResult(
                 isValid = true,
                 canonicalUrl = urlCandidate,
                 shortcode = cleanId.ifBlank { "direct" },
-                isDirectMedia = true
+                isDirectMedia = true,
+                contentKind = if (isDirectImageUrl(urlCandidate)) "post" else "direct"
             )
         }
 
         if (host !in ALLOWED_HOSTS) {
-            // Allow other public http/https social/video pages so users can pass them to
-            // a Cobalt/yt-dlp backend or open them in the built-in WebView Media Sniffer.
             if (host.contains('.')) {
                 val safeId = (host.substringBefore('.') + "_" + path.substringAfterLast('/'))
                     .replace(Regex("[^A-Za-z0-9_-]"), "_")
@@ -111,23 +137,15 @@ object InstagramUrlParser {
                     isValid = true,
                     canonicalUrl = urlCandidate,
                     shortcode = safeId,
-                    isWebPage = true
+                    isWebPage = true,
+                    contentKind = "web"
                 )
             }
             return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Paste a valid Instagram Reel, social video page, or direct .mp4 / .mp3 URL."
+                errorMessage = "Paste a valid Instagram Reel, Post, Story, or direct .mp4 / .mp3 URL."
             )
         }
-
-        val match = REEL_PATH_REGEX.matchEntire(path)
-            ?: return UrlValidationResult(
-                isValid = false,
-                errorMessage = "Instagram link must point to a public Reel or post (/reel/..., /reels/..., /p/...)."
-            )
-
-        val kindSegment = match.groupValues[1].lowercase()
-        val shortcode = match.groupValues[2]
 
         val removedParams = mutableListOf<String>()
         val query = uri.rawQuery
@@ -140,18 +158,74 @@ object InstagramUrlParser {
             }
         }
 
-        val canonicalType = when (kindSegment) {
-            "p" -> "p"
-            "tv" -> "tv"
-            else -> "reel"
+        // 1. Stories: /stories/<username>/<storyId>/ or /stories/<username>/
+        STORY_PATH_REGEX.matchEntire(path)?.let { storyMatch ->
+            val username = storyMatch.groupValues[1]
+            val storyId = storyMatch.groupValues.getOrNull(2).orEmpty().ifBlank { "latest" }
+            val canonicalUrl = if (storyId != "latest") {
+                "https://www.instagram.com/stories/$username/$storyId/"
+            } else {
+                "https://www.instagram.com/stories/$username/"
+            }
+            return UrlValidationResult(
+                isValid = true,
+                canonicalUrl = canonicalUrl,
+                shortcode = if (storyId != "latest") storyId else "story_$username",
+                removedParams = removedParams.distinct(),
+                contentKind = "story",
+                storyUsername = username
+            )
         }
-        val canonicalUrl = "https://www.instagram.com/$canonicalType/$shortcode/"
+
+        // 2. Reels, Posts, IGTV, Share links, Highlights
+        val reelMatch = REEL_PATH_REGEX.matchEntire(path)
+        if (reelMatch != null) {
+            val kindSegment = reelMatch.groupValues[1].lowercase()
+            val shortcode = reelMatch.groupValues[2]
+            val (canonicalType, contentKind) = when (kindSegment) {
+                "p", "share/p" -> "p" to "post"
+                "tv" -> "tv" to "tv"
+                "s", "share/s" -> "s" to "story"
+                else -> "reel" to "reel"
+            }
+            val canonicalUrl = if (kindSegment.startsWith("share/")) {
+                // Keep original share URL structure so redirects resolve cleanly
+                "https://www.instagram.com/$kindSegment/$shortcode/"
+            } else {
+                "https://www.instagram.com/$canonicalType/$shortcode/"
+            }
+            return UrlValidationResult(
+                isValid = true,
+                canonicalUrl = canonicalUrl,
+                shortcode = shortcode,
+                removedParams = removedParams.distinct(),
+                contentKind = contentKind
+            )
+        }
+
+        // 3. Username-scoped Reel/Post links: /username/reel/ID/ or /username/p/ID/
+        USER_SCOPED_POST_REGEX.matchEntire(path)?.let { userMatch ->
+            val username = userMatch.groupValues[1]
+            val kindSegment = userMatch.groupValues[2].lowercase()
+            val shortcode = userMatch.groupValues[3]
+            val (canonicalType, contentKind) = when (kindSegment) {
+                "p" -> "p" to "post"
+                "tv" -> "tv" to "tv"
+                else -> "reel" to "reel"
+            }
+            return UrlValidationResult(
+                isValid = true,
+                canonicalUrl = "https://www.instagram.com/$canonicalType/$shortcode/",
+                shortcode = shortcode,
+                removedParams = removedParams.distinct(),
+                contentKind = contentKind,
+                storyUsername = username
+            )
+        }
 
         return UrlValidationResult(
-            isValid = true,
-            canonicalUrl = canonicalUrl,
-            shortcode = shortcode,
-            removedParams = removedParams.distinct()
+            isValid = false,
+            errorMessage = "Instagram link must point to a public Reel, Post (/p/...), or Story (/stories/...)."
         )
     }
 

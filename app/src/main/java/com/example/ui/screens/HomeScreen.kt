@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PlaylistAdd
@@ -54,6 +55,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -108,6 +111,7 @@ fun HomeScreen(
     onSelectFormat: (DownloadFormat) -> Unit,
     onDownloadClick: (ReelMetadata) -> Unit,
     onRetryFetch: () -> Unit,
+    onToggleAutoDownload: (Boolean) -> Unit,
     onOpenWebExtractor: (String?) -> Unit,
     onOpenBackendSettings: () -> Unit,
     onCancelTask: (String) -> Unit,
@@ -152,9 +156,12 @@ fun HomeScreen(
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Image(
                                     painter = painterResource(R.drawable.app_icon_fg),
                                     contentDescription = "All in One Download logo",
@@ -164,16 +171,20 @@ fun HomeScreen(
                                         .clip(RoundedCornerShape(13.dp))
                                 )
                                 Spacer(Modifier.width(12.dp))
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = "All in One",
                                         style = MaterialTheme.typography.headlineSmall,
-                                        color = MaterialTheme.colorScheme.onBackground
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Reels Downloader & AI",
+                                        text = "Reels, Posts & Stories",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -181,8 +192,8 @@ fun HomeScreen(
                             StatusPillBadge(
                                 text = when {
                                     settings.demoModeEnabled -> "Demo"
-                                    settings.backendBaseUrl.isNotBlank() -> "Extractor API"
-                                    else -> "Live + Sniffer"
+                                    settings.backendBaseUrl.isNotBlank() -> "API Ready"
+                                    else -> "Auto Live"
                                 },
                                 color = if (settings.demoModeEnabled) extended.warning else extended.success,
                                 containerColor = if (settings.demoModeEnabled) {
@@ -230,13 +241,13 @@ fun HomeScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Paste Reel or Video Link",
+                        text = "Paste Reel, Post or Story Link",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Instagram Reels, social video pages & direct .mp4/.mp3 • Saves to Downloads & Gallery",
+                        text = "Just paste — downloads automatically to Downloads & Gallery",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -247,9 +258,11 @@ fun HomeScreen(
                         onValueChange = onUrlChanged,
                         placeholder = {
                             Text(
-                                text = "Instagram Reel or https://…/video.mp4",
+                                text = "Instagram Reel, Post, Story or .mp4 URL",
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         },
                         leadingIcon = {
@@ -318,11 +331,15 @@ fun HomeScreen(
                                     Spacer(Modifier.width(7.dp))
                                     Text(
                                         text = when {
-                                            result.isDirectMedia -> "Direct HD media ready • Saves via DownloadManager"
-                                            result.isWebPage -> "Public page ready • Use Browser Extractor or API"
+                                            result.isDirectMedia -> "Direct HD media ready • Auto-saves to Gallery"
+                                            result.contentKind == "story" ->
+                                                "Valid Story${result.storyUsername?.let { " • @$it" } ?: ""}"
+                                            result.contentKind == "post" ->
+                                                "Valid Post • ID ${result.shortcode}"
+                                            result.isWebPage -> "Public page ready • Extracting automatically"
                                             result.removedParams.isNotEmpty() ->
-                                                "Valid Reel • Stripped: ${result.removedParams.joinToString(", ")}"
-                                            else -> "Valid Reel link • ID ${result.shortcode}"
+                                                "Valid Reel • Cleaned tracking params"
+                                            else -> "Valid Reel • ID ${result.shortcode}"
                                         },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = extended.success,
@@ -389,7 +406,42 @@ fun HomeScreen(
                         )
                     }
 
-                    Spacer(Modifier.height(8.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-download on paste",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Saves Reels, Posts & Stories instantly with zero extra taps",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Switch(
+                            checked = settings.autoDownloadOnPaste,
+                            onCheckedChange = onToggleAutoDownload,
+                            colors = SwitchDefaults.colors(
+                                checkedTrackColor = BrandMagenta,
+                                checkedThumbColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("home_auto_download_switch")
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -766,12 +818,19 @@ private fun MediaPreviewCard(
             )
             Spacer(Modifier.height(8.dp))
 
+            val availableFormats = if (metadata.isImagePost) {
+                listOf(DownloadFormat.IMAGE_JPG)
+            } else {
+                DownloadFormat.selectableFormats
+            }
+            val effectiveSelected = if (metadata.isImagePost) DownloadFormat.IMAGE_JPG else selectedFormat
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                DownloadFormat.entries.forEach { format ->
-                    val isSelected = selectedFormat == format
+                availableFormats.forEach { format ->
+                    val isSelected = effectiveSelected == format
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = if (isSelected) {
@@ -794,7 +853,11 @@ private fun MediaPreviewCard(
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Icon(
-                                imageVector = if (format.isAudio) Icons.Rounded.MusicNote else Icons.Rounded.Videocam,
+                                imageVector = when {
+                                    format.isAudio -> Icons.Rounded.MusicNote
+                                    format.isImage -> Icons.Rounded.Image
+                                    else -> Icons.Rounded.Videocam
+                                },
                                 contentDescription = null,
                                 tint = if (isSelected) BrandMagenta else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(18.dp)
@@ -820,7 +883,7 @@ private fun MediaPreviewCard(
             Spacer(Modifier.height(14.dp))
 
             GradientActionButton(
-                text = "Download ${selectedFormat.shortLabel}",
+                text = "Download ${effectiveSelected.shortLabel}",
                 icon = Icons.Rounded.Download,
                 brush = ReelHorizontalBrush,
                 onClick = onDownloadClick,

@@ -86,6 +86,7 @@ fun SettingsScreen(
     onSetDarkMode: (Boolean) -> Unit,
     onSetDefaultQuality: (DownloadFormat) -> Unit,
     onSetAutoPaste: (Boolean) -> Unit,
+    onSetAutoDownload: (Boolean) -> Unit,
     onSetAutoSaveToGallery: (Boolean) -> Unit,
     onSetDemoMode: (Boolean) -> Unit,
     onSaveBackendUrl: (String) -> Unit,
@@ -343,7 +344,7 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(6.dp))
                     Text(
-                        text = "Optional primary extractor for Instagram Reels & social videos. Supports both Cobalt API endpoints and yt-dlp /api/fetch-reel servers. If left blank, the built-in Browser Extractor captures streams directly.",
+                        text = "Optional — leave BLANK to use the built-in automatic extractor. Only enter a real Cobalt or yt-dlp JSON API endpoint (do NOT paste instagram.com or a normal website URL).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -361,8 +362,8 @@ fun SettingsScreen(
                     OutlinedTextField(
                         value = backendUrlDraft,
                         onValueChange = { backendUrlDraft = it },
-                        label = { Text("Cobalt or yt-dlp Extractor API URL") },
-                        placeholder = { Text("https://your-cobalt-or-ytdlp.example") },
+                        label = { Text("Cobalt or yt-dlp JSON API URL (Optional)") },
+                        placeholder = { Text("Leave blank or enter JSON API URL") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         colors = OutlinedTextFieldDefaults.colors(
@@ -376,15 +377,30 @@ fun SettingsScreen(
                             .testTag("backend_url_input_field")
                     )
                     Spacer(Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = { onSaveBackendUrl(backendUrlDraft) },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .align(Alignment.End)
-                            .height(48.dp)
-                            .testTag("save_backend_url_button")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
                     ) {
-                        Text("Save Endpoint")
+                        if (backendUrlDraft.isNotBlank() || settings.backendBaseUrl.isNotBlank()) {
+                            TextButton(
+                                onClick = {
+                                    backendUrlDraft = ""
+                                    onSaveBackendUrl("")
+                                },
+                                modifier = Modifier.testTag("clear_backend_url_button")
+                            ) {
+                                Text("Clear", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = { onSaveBackendUrl(backendUrlDraft) },
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("save_backend_url_button")
+                        ) {
+                            Text("Save Endpoint")
+                        }
                     }
                 }
             }
@@ -416,7 +432,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        DownloadFormat.entries.forEach { format ->
+                        DownloadFormat.selectableFormats.forEach { format ->
                             val selected = settings.defaultQuality == format
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
@@ -450,8 +466,17 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(14.dp))
                     SettingsSwitchRow(
+                        title = "Auto-Download on Paste",
+                        subtitle = "Automatically extract and start downloading Reels, Posts & Stories on paste",
+                        checked = settings.autoDownloadOnPaste,
+                        onCheckedChange = onSetAutoDownload,
+                        testTag = "auto_download_switch"
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                    SettingsSwitchRow(
                         title = "Auto-Save to Gallery",
-                        subtitle = "Save downloaded HD videos directly into Movies/AllInOneDownload",
+                        subtitle = "Save videos to Movies/ and photos to Pictures/ AllInOneDownload",
                         checked = settings.autoSaveToGallery,
                         onCheckedChange = onSetAutoSaveToGallery,
                         testTag = "auto_save_gallery_switch"
@@ -460,7 +485,7 @@ fun SettingsScreen(
                     Spacer(Modifier.height(10.dp))
                     SettingsSwitchRow(
                         title = "Auto-Paste from Clipboard",
-                        subtitle = "Automatically detect copied Instagram Reel or .mp4 links on launch",
+                        subtitle = "Automatically detect copied Instagram Reel, Post, Story or .mp4 links",
                         checked = settings.autoPasteClipboard,
                         onCheckedChange = onSetAutoPaste,
                         testTag = "auto_paste_switch"

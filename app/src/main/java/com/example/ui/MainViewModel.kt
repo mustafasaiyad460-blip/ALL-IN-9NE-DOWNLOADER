@@ -55,6 +55,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 6)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
+    private val _autoDownloadEvents = MutableSharedFlow<ReelMetadata>(extraBufferCapacity = 4)
+    val autoDownloadEvents: SharedFlow<ReelMetadata> = _autoDownloadEvents.asSharedFlow()
+
     private val downloadManager = DownloadQueueManager(
         context = appContext,
         repository = repository,
@@ -107,6 +110,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _webExtractorUrl = MutableStateFlow<String?>(null)
     val webExtractorUrl: StateFlow<String?> = _webExtractorUrl.asStateFlow()
+
+    private val _silentExtractUrl = MutableStateFlow<String?>(null)
+    val silentExtractUrl: StateFlow<String?> = _silentExtractUrl.asStateFlow()
 
     // Downloads library state
     private val _searchQuery = MutableStateFlow("")
@@ -185,10 +191,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onUrlInputChanged(newText: String) {
+        val previous = _urlInput.value
         _urlInput.value = newText
-        _validation.value = if (newText.isBlank()) null else InstagramUrlParser.validateAndClean(newText)
+        val check = if (newText.isBlank()) null else InstagramUrlParser.validateAndClean(newText)
+        _validation.value = check
         if (_fetchState.value is MediaFetchState.Error) {
             _fetchState.value = MediaFetchState.Idle
+        }
+        // If user pasted a complete Instagram Reel/Post/Story or direct media link into the box,
+        // automatically start extracting & downloading without needing extra taps!
+        val pastedFullUrl = (newText.length - previous.length) >= 12
+        if (pastedFullUrl && settings.value.autoDownloadOnPaste && check != null && check.isValid && !check.isWebPage) {
+            fetchPreview(newText)
         }
     }
 
@@ -211,8 +225,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (clip == lastAutoPastedClip) return
         if (InstagramUrlParser.looksLikeInstagramUrl(clip)) {
             lastAutoPastedClip = clip
-            onUrlInputChanged(clip)
-            emitMessage("Video / Reel link detected from clipboard")
+            _urlInput.value = clip
+            _validation.value = InstagramUrlParser.validateAndClean(clip)
+            emitMessage("Link detected — starting automatically…")
+            if (currentSettings.autoDownloadOnPaste) {
+                fetchPreview(clip)
+            }
         }
     }
 
@@ -222,7 +240,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emitMessage("Clipboard is empty")
             return
         }
-        onUrlInputChanged(clip)
+        _urlInput.value = clip
+        _validation.value = InstagramUrlParser.validateAndClean(clip)
+        if (_fetchState.value is MediaFetchState.Error) {
+            _fetchState.value = MediaFetchState.Idle
+        }
         if (InstagramUrlParser.looksLikeAnyVideoUrl(clip)) {
             fetchPreview(clip)
         }
@@ -256,15 +278,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val check = InstagramUrlParser.validateAndClean(target)
         _validation.value = check
         if (!check.isValid) {
+            _silentExtractUrl.value = null
             _fetchState.value = MediaFetchState.Error(
                 title = "Invalid Link",
-                message = check.errorMessage ?: "Paste a valid Instagram Reel or direct .mp4 / .mp3 URL.",
-                canUseDemo = !settings.value.demoModeEnabled
+                message = check.errorMessage ?: "Paste a valid Instagram Reel, Post, Story, or direct .mp4 / .mp3 URL.",
+                canUseDemo = false
             )
             return
         }
 
         viewModelScope.launch {
+            _silentExtractUrl.value = null
             _fetchState.value = MediaFetchState.Loading
             val currentSettings = settings.value
             val result = mediaFetcher.fetchReel(
@@ -272,15 +296,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 demoModeEnabled = currentSettings.demoModeEnabled,
                 backendBaseUrl = currentSettings.backendBaseUrl
             )
-            _fetchState.value = result
+            when {
+                result is MediaFetchState.Success -> {
+                    _fetchState.value = result
+                    if (currentSettings.autoDownloadOnPaste && !result.metadata.isDemo) {
+                        _autoDownloadEvents.emit(result.metadata)
+                    }
+                }
+                result is MediaFetchState.Error && result.canOpenWebExtractor -> {
+                    // Seamlessly launch the hidden in-app WebView extractor without leaving the Home screen!
+                    _silentExtractUrl.value = result.targetUrl ?: check.canonicalUrl
+                }
+                else -> {
+                    _fetchState.value = result
+                }
+            }
         }
+    }
+
+    fun onSilentExtractionSuccess(metadata: ReelMetadata) {
+        _silentExtractUrl.value = null
+        _fetchState.value = MediaFetchState.Success(metadata)
+        if (settings.value.autoDownloadOnPaste && !metadata.isDemo) {
+            viewModelScope.launch {
+                _autoDownloadEvents.emit(metadata)
+            }
+        }
+    }
+
+    fun onSilentExtractionFailed(reason: String) {
+        val target = _silentExtractUrl.value
+        _silentExtractUrl.value = null
+        _fetchState.value = MediaFetchState.Error(
+            title = "Needs Sign-In or Manual Play",
+            message = reason,
+            canUseDemo = false,
+            canOpenWebExtractor = true,
+            targetUrl = target
+        )
     }
 
     fun openBackendSettings() {
         _currentTab.value = AppTab.SETTINGS
     }
 
+    fun clearBadBackendUrl() {
+        viewModelScope.launch {
+            settingsStore.setBackendBaseUrl("")
+            emitMessage("Cleared invalid Extractor API URL — using built-in extraction")
+        }
+    }
+
     fun openWebExtractor(overrideUrl: String? = null) {
+        _silentExtractUrl.value = null
         val raw = (overrideUrl ?: _urlInput.value).trim()
         val check = InstagramUrlParser.validateAndClean(raw)
         val target = when {
@@ -302,7 +370,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _webExtractorUrl.value = null
         _fetchState.value = MediaFetchState.Success(metadata)
         _currentTab.value = AppTab.HOME
-        requestDownload(metadata, DownloadFormat.HD_1080)
+        val targetFormat = if (metadata.isImagePost) DownloadFormat.IMAGE_JPG else DownloadFormat.HD_1080
+        requestDownload(metadata, targetFormat)
     }
 
     fun verifyAndUnlockWithApiKey(rawKey: String) {
@@ -344,12 +413,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestDownload(metadata: ReelMetadata, format: DownloadFormat = _selectedFormat.value) {
+        val effectiveFormat = if (metadata.isImagePost) DownloadFormat.IMAGE_JPG else format
         viewModelScope.launch {
             val existing = repository.findDuplicateByUrl(metadata.canonicalUrl)
             if (existing != null) {
                 _duplicateCandidate.value = metadata to existing
             } else {
-                enqueueDownload(metadata, format)
+                enqueueDownload(metadata, effectiveFormat)
             }
         }
     }
@@ -357,7 +427,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmDuplicateDownload() {
         val pair = _duplicateCandidate.value ?: return
         _duplicateCandidate.value = null
-        enqueueDownload(pair.first, _selectedFormat.value)
+        val effectiveFormat = if (pair.first.isImagePost) DownloadFormat.IMAGE_JPG else _selectedFormat.value
+        enqueueDownload(pair.first, effectiveFormat)
     }
 
     fun viewExistingDuplicate() {
@@ -664,6 +735,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAutoPasteClipboard(enabled: Boolean) {
         viewModelScope.launch { settingsStore.setAutoPasteClipboard(enabled) }
+    }
+
+    fun setAutoDownloadOnPaste(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setAutoDownloadOnPaste(enabled)
+            emitMessage(if (enabled) "Auto-download on paste ON" else "Auto-download on paste OFF")
+        }
     }
 
     fun setAutoSaveToGallery(enabled: Boolean) {

@@ -76,15 +76,16 @@ object GallerySaver {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val resolver = context.contentResolver
                 val isAudio = format.isAudio
-                val collection: Uri = if (isAudio) {
-                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val isImage = format.isImage
+                val collection: Uri = when {
+                    isAudio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    else -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 }
-                val relativePath = if (isAudio) {
-                    "${Environment.DIRECTORY_MUSIC}/$FOLDER_NAME"
-                } else {
-                    "${Environment.DIRECTORY_MOVIES}/$FOLDER_NAME"
+                val relativePath = when {
+                    isAudio -> "${Environment.DIRECTORY_MUSIC}/$FOLDER_NAME"
+                    isImage -> "${Environment.DIRECTORY_PICTURES}/$FOLDER_NAME"
+                    else -> "${Environment.DIRECTORY_MOVIES}/$FOLDER_NAME"
                 }
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -147,15 +148,16 @@ object GallerySaver {
     ): Result<String> {
         val resolver = context.contentResolver
         val isAudio = format.isAudio
-        val collection: Uri = if (isAudio) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val isImage = format.isImage
+        val collection: Uri = when {
+            isAudio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        val relativePath = if (isAudio) {
-            "${Environment.DIRECTORY_MUSIC}/$FOLDER_NAME"
-        } else {
-            "${Environment.DIRECTORY_MOVIES}/$FOLDER_NAME"
+        val relativePath = when {
+            isAudio -> "${Environment.DIRECTORY_MUSIC}/$FOLDER_NAME"
+            isImage -> "${Environment.DIRECTORY_PICTURES}/$FOLDER_NAME"
+            else -> "${Environment.DIRECTORY_MOVIES}/$FOLDER_NAME"
         }
 
         val values = ContentValues().apply {
@@ -201,7 +203,11 @@ object GallerySaver {
         format: DownloadFormat
     ): Result<String> {
         val baseDir = Environment.getExternalStoragePublicDirectory(
-            if (format.isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+            when {
+                format.isAudio -> Environment.DIRECTORY_MUSIC
+                format.isImage -> Environment.DIRECTORY_PICTURES
+                else -> Environment.DIRECTORY_MOVIES
+            }
         )
         val targetDir = File(baseDir, FOLDER_NAME).apply { mkdirs() }
         val targetFile = File(targetDir, fileName)

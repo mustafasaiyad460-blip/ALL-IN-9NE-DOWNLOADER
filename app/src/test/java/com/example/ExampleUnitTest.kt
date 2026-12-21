@@ -115,4 +115,27 @@ class ExampleUnitTest {
         assertFalse(com.example.ui.components.isLikelyVideoStreamUrl("https://cdn.example.com/stream/playlist.m3u8"))
         assertFalse(com.example.ui.components.isLikelyVideoStreamUrl("https://cdn.example.com/v/reel.mp4?bytestart=0&byteend=512"))
     }
+
+    @Test
+    fun parsesInstagramPostsStoriesAndShareLinks() {
+        val post = InstagramUrlParser.validateAndClean("https://www.instagram.com/p/Cx9Ab12CdEf/?img_index=1")
+        assertTrue(post.isValid)
+        assertEquals("post", post.contentKind)
+        assertEquals("Cx9Ab12CdEf", post.shortcode)
+
+        val story = InstagramUrlParser.validateAndClean("https://www.instagram.com/stories/natgeo/3456789012345/")
+        assertTrue(story.isValid)
+        assertEquals("story", story.contentKind)
+        assertEquals("natgeo", story.storyUsername)
+        assertEquals("3456789012345", story.shortcode)
+
+        val userScoped = InstagramUrlParser.validateAndClean("https://www.instagram.com/pixel.dev/reel/DhIpReuIxvC/")
+        assertTrue(userScoped.isValid)
+        assertEquals("reel", userScoped.contentKind)
+        assertEquals("DhIpReuIxvC", userScoped.shortcode)
+
+        val directImg = InstagramUrlParser.validateAndClean("https://cdn.example.com/photo/post.jpg")
+        assertTrue(directImg.isValid)
+        assertTrue(directImg.isDirectMedia)
+    }
 }

@@ -21,6 +21,7 @@ class SettingsStore(private val context: Context) {
         val DARK_MODE = booleanPreferencesKey("dark_mode")
         val DEFAULT_QUALITY = stringPreferencesKey("default_quality")
         val AUTO_PASTE = booleanPreferencesKey("auto_paste_clipboard")
+        val AUTO_DOWNLOAD = booleanPreferencesKey("auto_download_on_paste")
         val AUTO_SAVE_GALLERY = booleanPreferencesKey("auto_save_gallery")
         val DEMO_MODE = booleanPreferencesKey("demo_mode_enabled_v2")
         val BACKEND_URL = stringPreferencesKey("backend_base_url")
@@ -31,6 +32,7 @@ class SettingsStore(private val context: Context) {
             isDarkMode = prefs[Keys.DARK_MODE] ?: true,
             defaultQuality = DownloadFormat.fromId(prefs[Keys.DEFAULT_QUALITY] ?: DownloadFormat.HD_1080.id),
             autoPasteClipboard = prefs[Keys.AUTO_PASTE] ?: true,
+            autoDownloadOnPaste = prefs[Keys.AUTO_DOWNLOAD] ?: true,
             autoSaveToGallery = prefs[Keys.AUTO_SAVE_GALLERY] ?: true,
             demoModeEnabled = prefs[Keys.DEMO_MODE] ?: false,
             backendBaseUrl = prefs[Keys.BACKEND_URL] ?: ""
@@ -47,6 +49,10 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setAutoPasteClipboard(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.AUTO_PASTE] = enabled }
+    }
+
+    suspend fun setAutoDownloadOnPaste(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.AUTO_DOWNLOAD] = enabled }
     }
 
     suspend fun setAutoSaveToGallery(enabled: Boolean) {

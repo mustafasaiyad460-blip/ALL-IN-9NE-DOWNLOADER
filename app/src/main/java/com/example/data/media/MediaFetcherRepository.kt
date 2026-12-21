@@ -18,14 +18,15 @@ import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 /**
- * Cleanly separated Media Fetching Layer.
- * NEVER substitutes fake demo videos for real pasted Instagram URLs.
+ * Cleanly separated Media Fetching Layer supporting Instagram Reels, Posts (video & photo),
+ * Stories, and direct HD media URLs.
  *
  * Resolution order when Demo Mode is OFF (default):
- *  1. Direct public HD media URLs (.mp4, .webm, .mov, .mp3, etc.)
- *  2. Configured `/api/fetch-reel` (yt-dlp) backend endpoint if set in Settings
- *  3. On-device public Instagram embed/page extractor (for public Reels without login)
- *  4. Clear, honest error message if Instagram blocks extraction or account is private
+ *  1. Direct media URLs (.mp4, .webm, .mov, .mp3, .jpg, .png, etc.)
+ *  2. Configured Cobalt / yt-dlp JSON Extractor API (HTML responses safely detected, never crashing)
+ *  3. On-device multi-endpoint public Instagram extractor (embed captioned, embed, canonical, og tags)
+ *  4. Returns Error with `canOpenWebExtractor = true` so the ViewModel automatically runs the
+ *     Silent In-App WebView Extractor without leaving the Home screen.
  */
 class MediaFetcherRepository {
     private val httpClient = OkHttpClient.Builder()
@@ -104,18 +105,16 @@ class MediaFetcherRepository {
         if (!validation.isValid) {
             return@withContext MediaFetchState.Error(
                 title = "Invalid Link",
-                message = validation.errorMessage ?: "Please paste a valid public Instagram Reel or direct .mp4 / .mp3 link.",
+                message = validation.errorMessage ?: "Please paste a valid Instagram Reel, Post, Story, or direct .mp4 / .mp3 link.",
                 canUseDemo = false
             )
         }
 
-        // 1. Direct public media link (.mp4 / .mp3 / etc.) always downloads the real file!
+        // 1. Direct media link (.mp4, .mp3, .jpg, etc.) always downloads directly!
         if (validation.isDirectMedia) {
             return@withContext fetchDirectMediaPreview(validation.canonicalUrl, validation.shortcode)
         }
 
-        // Only return a demo sample if Demo Mode is explicitly ON *and* the link is one of our DEMO shortcodes.
-        // Never substitute a fake video for a real Instagram Reel URL!
         if (demoModeEnabled) {
             val matchingDemo = demoReels.firstOrNull {
                 it.shortcode.equals(validation.shortcode, ignoreCase = true)
@@ -126,75 +125,117 @@ class MediaFetcherRepository {
             }
         }
 
-        // 2. If user configured a live Cobalt or yt-dlp Extractor API endpoint, query it first.
+        // 2. Try configured Extractor API endpoint (safely ignoring HTML/misconfigured endpoints!)
         val endpoint = resolveFetchEndpoint(backendBaseUrl)
+        var backendError: MediaFetchState.Error? = null
         if (!endpoint.isNullOrBlank()) {
-            val backendResult = fetchFromBackend(endpoint, validation.canonicalUrl, rawUrl.trim(), validation.shortcode)
+            val backendResult = fetchFromBackend(
+                endpoint = endpoint,
+                canonicalUrl = validation.canonicalUrl,
+                originalUrl = rawUrl.trim(),
+                shortcode = validation.shortcode
+            )
             if (backendResult is MediaFetchState.Success) {
                 return@withContext backendResult
             }
-            if (backendResult is MediaFetchState.Error &&
-                (backendResult.title.contains("Private", true) ||
-                    backendResult.title.contains("Not Found", true) ||
-                    backendResult.title.contains("Rate Limit", true))
-            ) {
-                return@withContext backendResult.copy(
-                    canOpenWebExtractor = true,
-                    targetUrl = validation.canonicalUrl
-                )
+            if (backendResult is MediaFetchState.Error) {
+                backendError = backendResult
             }
-            if (!validation.isWebPage) {
-                val directAttempt = fetchPublicInstagramDirect(validation.canonicalUrl, rawUrl.trim(), validation.shortcode)
-                return@withContext if (directAttempt is MediaFetchState.Success) directAttempt else backendResult
-            }
-            return@withContext backendResult
         }
 
-        // 3. For non-Instagram public social video pages, guide directly to the built-in WebView Media Sniffer.
+        // 3. For non-Instagram public pages, hand off to silent/browser extractor.
         if (validation.isWebPage) {
-            return@withContext MediaFetchState.Error(
-                title = "Open in Browser Extractor",
-                message = "To capture the real HD .mp4 stream from this page, tap \"Open Browser Extractor\" below — or configure a Cobalt / yt-dlp Extractor API endpoint in Settings.",
+            return@withContext backendError ?: MediaFetchState.Error(
+                title = "Extracting via In-App Engine",
+                message = "Could not extract a direct .mp4 automatically. Opening built-in extractor to capture the video stream.",
                 canUseDemo = false,
                 canOpenWebExtractor = true,
                 targetUrl = validation.canonicalUrl
             )
         }
 
-        // 4. Direct on-device public Instagram embed/page extraction.
-        fetchPublicInstagramDirect(validation.canonicalUrl, rawUrl.trim(), validation.shortcode)
+        // 4. Always try on-device public Instagram extraction (Reels, Posts, Stories) — even if backend returned HTML!
+        val directResult = fetchPublicInstagramDirect(
+            canonicalUrl = validation.canonicalUrl,
+            originalUrl = rawUrl.trim(),
+            shortcode = validation.shortcode,
+            contentKind = validation.contentKind,
+            storyUsername = validation.storyUsername
+        )
+        if (directResult is MediaFetchState.Success) {
+            return@withContext directResult
+        }
+
+        // Never surface cryptic HTML-to-JSON parsing errors when direct extraction gives a clearer message
+        return@withContext if (directResult is MediaFetchState.Error) {
+            val note = if (backendError != null &&
+                backendError.title.contains("Invalid Extractor", ignoreCase = true)
+            ) {
+                "${directResult.message}\n\nNote: Your Extractor API URL in Settings returned a web page (HTML) instead of JSON, so it was skipped."
+            } else {
+                directResult.message
+            }
+            directResult.copy(message = note, canOpenWebExtractor = true, targetUrl = validation.canonicalUrl)
+        } else {
+            backendError ?: MediaFetchState.Error(
+                title = "Could Not Extract Automatically",
+                message = "This public ${validation.contentKind} needs browser rendering to load the stream.",
+                canOpenWebExtractor = true,
+                targetUrl = validation.canonicalUrl
+            )
+        }
     }
 
     private fun fetchPublicInstagramDirect(
         canonicalUrl: String,
         originalUrl: String,
-        shortcode: String
+        shortcode: String,
+        contentKind: String,
+        storyUsername: String?
     ): MediaFetchState {
-        val candidateUrls = listOf(
-            "https://www.instagram.com/reel/$shortcode/embed/captioned/",
-            "https://www.instagram.com/p/$shortcode/embed/captioned/",
+        // Resolve /share/ redirect links first if needed
+        val effectiveCanonical = if (canonicalUrl.contains("/share/", ignoreCase = true)) {
+            resolveRedirectUrl(canonicalUrl) ?: canonicalUrl
+        } else {
             canonicalUrl
-        )
+        }
+        val effectiveParsed = InstagramUrlParser.validateAndClean(effectiveCanonical)
+        val effectiveCode = if (effectiveParsed.isValid && !effectiveParsed.isWebPage) {
+            effectiveParsed.shortcode
+        } else shortcode
+
+        val candidateUrls = buildList {
+            if (contentKind == "story") {
+                add(effectiveCanonical)
+                if (!storyUsername.isNullOrBlank()) {
+                    add("https://www.instagram.com/stories/$storyUsername/")
+                }
+            } else {
+                add("https://www.instagram.com/reel/$effectiveCode/embed/captioned/")
+                add("https://www.instagram.com/p/$effectiveCode/embed/captioned/")
+                add("https://www.instagram.com/p/$effectiveCode/embed/")
+                add("https://www.instagram.com/reel/$effectiveCode/embed/")
+                add(effectiveCanonical)
+            }
+        }.distinct()
 
         var lastNetworkError: String? = null
         var sawLoginOrPrivateWall = false
         var sawValidPageWithoutStream = false
         var fallbackThumbnail: String? = null
         var fallbackCaption: String? = null
-        var fallbackCreator: String? = null
+        var fallbackCreator: String? = storyUsername?.let { "@$it" }
 
         for (pageUrl in candidateUrls) {
-            val isEmbed = pageUrl.contains("/embed/")
+            val isEmbed = pageUrl.contains("/embed")
+            val ua = if (isEmbed) {
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            } else {
+                "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+            }
             val request = Request.Builder()
                 .url(pageUrl)
-                .header(
-                    "User-Agent",
-                    if (isEmbed) {
-                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                    } else {
-                        "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
-                    }
-                )
+                .header("User-Agent", ua)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Referer", "https://www.instagram.com/")
@@ -209,11 +250,13 @@ class MediaFetcherRepository {
                         return@use
                     }
                     if (!response.isSuccessful) {
-                        if (response.code == 404) {
+                        if (response.code == 404 && contentKind != "story") {
                             return MediaFetchState.Error(
-                                title = "Reel Not Found",
-                                message = "This Instagram Reel link could not be found (HTTP 404). It may be deleted or private.",
-                                canUseDemo = false
+                                title = "Content Not Found",
+                                message = "This Instagram link could not be found (HTTP 404). It may be deleted or private.",
+                                canUseDemo = false,
+                                canOpenWebExtractor = false,
+                                targetUrl = effectiveCanonical
                             )
                         }
                         if (response.code == 401 || response.code == 403 || response.code == 429) {
@@ -228,27 +271,21 @@ class MediaFetcherRepository {
                     val videoUrl = extractVideoUrlFromHtml(html)
                     val thumbnailUrl = extractThumbnailUrlFromHtml(html) ?: fallbackThumbnail
                     val creator = extractCreatorFromHtml(html) ?: fallbackCreator ?: "@instagram"
-                    val caption = extractCaptionFromHtml(html) ?: fallbackCaption ?: "Instagram Reel $shortcode"
+                    val caption = extractCaptionFromHtml(html) ?: fallbackCaption ?: "Instagram ${contentKind.replaceFirstChar { it.uppercase() }} $effectiveCode"
 
                     if (!thumbnailUrl.isNullOrBlank()) fallbackThumbnail = thumbnailUrl
-                    if (caption != "Instagram Reel $shortcode") fallbackCaption = caption
+                    if (!caption.startsWith("Instagram ")) fallbackCaption = caption
                     if (creator != "@instagram") fallbackCreator = creator
 
                     if (!videoUrl.isNullOrBlank() && (videoUrl.startsWith("https://") || videoUrl.startsWith("http://"))) {
                         val sizeBytes = probeContentLength(videoUrl) ?: 10_500_000L
-                        val shortTitle = caption
-                            .lineSequence()
-                            .firstOrNull { it.isNotBlank() }
-                            ?.take(58)
-                            ?.trim()
-                            ?.ifBlank { "Reel $shortcode" }
-                            ?: "Reel $shortcode"
+                        val shortTitle = buildCleanTitle(caption, contentKind, effectiveCode)
 
                         return MediaFetchState.Success(
                             ReelMetadata(
-                                canonicalUrl = canonicalUrl,
+                                canonicalUrl = effectiveCanonical,
                                 originalUrl = originalUrl,
-                                shortcode = shortcode,
+                                shortcode = effectiveCode,
                                 title = shortTitle,
                                 creatorHandle = creator,
                                 caption = caption,
@@ -260,13 +297,15 @@ class MediaFetcherRepository {
                                 videoUrl720p = videoUrl,
                                 audioUrlMp3 = null,
                                 isDemo = false,
-                                isDirectMedia = false
+                                isDirectMedia = false,
+                                refererUrl = "https://www.instagram.com/"
                             )
                         )
                     } else {
                         sawValidPageWithoutStream = true
                         if (html.contains("login_required", ignoreCase = true) ||
-                            html.contains("This account is private", ignoreCase = true)
+                            html.contains("This account is private", ignoreCase = true) ||
+                            html.contains("accounts/login", ignoreCase = true)
                         ) {
                             sawLoginOrPrivateWall = true
                         }
@@ -281,6 +320,35 @@ class MediaFetcherRepository {
             }
         }
 
+        // For photo Posts (/p/...) with a valid high-res display image and no video, return the real photo!
+        val cleanImage = fallbackThumbnail
+        if (contentKind == "post" && !cleanImage.isNullOrBlank() &&
+            !cleanImage.contains("static.cdninstagram.com", ignoreCase = true) &&
+            !cleanImage.contains("rsrc.php", ignoreCase = true)
+        ) {
+            val caption = fallbackCaption ?: "Instagram Post $effectiveCode"
+            val creator = fallbackCreator ?: "@instagram"
+            val sizeBytes = probeContentLength(cleanImage) ?: 850_000L
+            return MediaFetchState.Success(
+                ReelMetadata(
+                    canonicalUrl = effectiveCanonical,
+                    originalUrl = originalUrl,
+                    shortcode = effectiveCode,
+                    title = buildCleanTitle(caption, "post", effectiveCode),
+                    creatorHandle = creator,
+                    caption = caption,
+                    durationSeconds = 0,
+                    baseSizeBytes1080p = sizeBytes,
+                    thumbnailUrl = cleanImage,
+                    thumbnailResName = "img_reel_tech",
+                    imageUrl = cleanImage,
+                    isDemo = false,
+                    isImagePost = true,
+                    refererUrl = "https://www.instagram.com/"
+                )
+            )
+        }
+
         return when {
             lastNetworkError != null && !sawValidPageWithoutStream && !sawLoginOrPrivateWall -> {
                 MediaFetchState.Error(
@@ -288,29 +356,49 @@ class MediaFetcherRepository {
                     message = lastNetworkError,
                     canUseDemo = false,
                     canOpenWebExtractor = true,
-                    targetUrl = canonicalUrl
+                    targetUrl = effectiveCanonical
+                )
+            }
+            contentKind == "story" -> {
+                MediaFetchState.Error(
+                    title = "Story Needs Login or Expired",
+                    message = "Instagram Stories usually require an account login or expire after 24 hours. Use Browser Extractor to sign in and capture it, or add a Cobalt / yt-dlp API in Settings.",
+                    canUseDemo = false,
+                    canOpenWebExtractor = true,
+                    targetUrl = effectiveCanonical
                 )
             }
             sawLoginOrPrivateWall -> {
                 MediaFetchState.Error(
                     title = "Instagram Blocked Direct Fetch",
-                    message = "Instagram requires login or blocked direct extraction for this Reel (or the account is private). Tap \"Open Browser Extractor\" to capture the real video stream, or add a Cobalt / yt-dlp Extractor API URL in Settings.",
+                    message = "Instagram asked for verification/login on this link (or the account is private). Tap \"Open Browser Extractor\" below or configure a valid JSON Extractor API in Settings.",
                     canUseDemo = false,
                     canOpenWebExtractor = true,
-                    targetUrl = canonicalUrl
+                    targetUrl = effectiveCanonical
                 )
             }
             else -> {
                 MediaFetchState.Error(
                     title = "Direct Stream Unavailable",
-                    message = "Could not extract the direct .mp4 stream automatically. Tap \"Open Browser Extractor\" to sniff the playing video, or configure a Cobalt / yt-dlp Extractor API in Settings.",
+                    message = "Could not extract the direct .mp4 stream automatically. Tap \"Open Browser Extractor\" to capture the playing video, or configure a Cobalt / yt-dlp JSON API in Settings.",
                     canUseDemo = false,
                     canOpenWebExtractor = true,
-                    targetUrl = canonicalUrl
+                    targetUrl = effectiveCanonical
                 )
             }
         }
     }
+
+    private fun resolveRedirectUrl(url: String): String? = runCatching {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36")
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            resp.request.url.toString()
+        }
+    }.getOrNull()
 
     private fun fetchFromBackend(
         endpoint: String,
@@ -318,11 +406,21 @@ class MediaFetcherRepository {
         originalUrl: String,
         shortcode: String
     ): MediaFetchState {
+        // Never POST to instagram.com if a user accidentally pasted it as an API endpoint
+        val host = runCatching { URI(endpoint).host?.lowercase().orEmpty() }.getOrDefault("")
+        if (InstagramUrlParser.isInstagramHost(host)) {
+            return MediaFetchState.Error(
+                title = "Invalid Extractor API URL",
+                message = "The Extractor API URL in Settings cannot be instagram.com. Enter a Cobalt or yt-dlp JSON server URL, or leave it blank.",
+                canOpenWebExtractor = true,
+                targetUrl = canonicalUrl
+            )
+        }
+
         val isExplicitYtDlpPath = endpoint.contains("/api/fetch-reel", ignoreCase = true)
         val payload = JSONObject().apply {
             put("url", canonicalUrl)
             if (!isExplicitYtDlpPath) {
-                // Cobalt-compatible request fields (safely ignored by generic REST extractors)
                 put("videoQuality", "1080")
                 put("downloadMode", "auto")
             }
@@ -338,6 +436,18 @@ class MediaFetcherRepository {
         return try {
             httpClient.newCall(request).execute().use { response ->
                 val bodyString = response.body?.string().orEmpty()
+                val contentType = response.header("Content-Type").orEmpty()
+
+                if (looksLikeHtmlResponse(bodyString, contentType)) {
+                    return MediaFetchState.Error(
+                        title = "Invalid Extractor API Response",
+                        message = "Your Extractor API URL returned an HTML web page instead of JSON. Leave the Extractor API blank in Settings or enter a real Cobalt / yt-dlp JSON endpoint.",
+                        canUseDemo = false,
+                        canOpenWebExtractor = true,
+                        targetUrl = canonicalUrl
+                    )
+                }
+
                 if (!response.isSuccessful) {
                     val serverMsg = runCatching {
                         val obj = JSONObject(bodyString)
@@ -354,10 +464,10 @@ class MediaFetcherRepository {
                             targetUrl = canonicalUrl
                         )
                         404 -> MediaFetchState.Error(
-                            title = "Video Not Found",
-                            message = serverMsg ?: "This link may be deleted, expired, or mistyped.",
+                            title = "Extractor Endpoint Not Found",
+                            message = serverMsg ?: "Check your Extractor API URL in Settings (HTTP 404).",
                             canUseDemo = false,
-                            canOpenWebExtractor = false,
+                            canOpenWebExtractor = true,
                             targetUrl = canonicalUrl
                         )
                         429 -> MediaFetchState.Error(
@@ -369,7 +479,7 @@ class MediaFetcherRepository {
                         )
                         else -> MediaFetchState.Error(
                             title = "Extractor API Failed (HTTP ${response.code})",
-                            message = serverMsg ?: "Your configured Extractor API couldn't fetch this link. You can still try the Browser Extractor.",
+                            message = serverMsg ?: "Your configured Extractor API couldn't fetch this link.",
                             canUseDemo = false,
                             canOpenWebExtractor = true,
                             targetUrl = canonicalUrl
@@ -390,7 +500,7 @@ class MediaFetcherRepository {
         } catch (_: SocketTimeoutException) {
             MediaFetchState.Error(
                 title = "Request Timed Out",
-                message = "The Extractor API took too long to respond. Try again or use Browser Extractor.",
+                message = "The Extractor API took too long to respond.",
                 canUseDemo = false,
                 canOpenWebExtractor = true,
                 targetUrl = canonicalUrl
@@ -403,10 +513,10 @@ class MediaFetcherRepository {
                 canOpenWebExtractor = true,
                 targetUrl = canonicalUrl
             )
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             MediaFetchState.Error(
-                title = "Unexpected Error",
-                message = e.localizedMessage ?: "Unable to parse response from your Extractor API.",
+                title = "Invalid Extractor API Response",
+                message = "The configured Extractor API did not return valid JSON. Leave it blank in Settings to use built-in extraction.",
                 canUseDemo = false,
                 canOpenWebExtractor = true,
                 targetUrl = canonicalUrl
@@ -414,9 +524,17 @@ class MediaFetcherRepository {
         }
     }
 
+    internal fun looksLikeHtmlResponse(body: String, contentType: String = ""): Boolean {
+        val trimmed = body.trimStart()
+        return contentType.contains("text/html", ignoreCase = true) ||
+            trimmed.startsWith("<!doctype", ignoreCase = true) ||
+            trimmed.startsWith("<html", ignoreCase = true) ||
+            trimmed.startsWith("<")
+    }
+
     /**
-     * Parses both Cobalt API responses (`status`: tunnel/redirect/stream/picker/error)
-     * and yt-dlp `/api/fetch-reel` JSON responses (`videoUrl1080p`/`videoUrl`/`audioUrlMp3`).
+     * Parses Cobalt API responses (`status`: tunnel/redirect/stream/picker/error) and
+     * yt-dlp `/api/fetch-reel` JSON responses safely — NEVER crashes on HTML or non-JSON bodies!
      */
     internal fun parseExtractorJson(
         bodyString: String,
@@ -424,7 +542,26 @@ class MediaFetcherRepository {
         originalUrl: String,
         shortcode: String
     ): MediaFetchState {
-        val json = JSONObject(bodyString)
+        val trimmed = bodyString.trim()
+        if (trimmed.isEmpty() || looksLikeHtmlResponse(trimmed) || !trimmed.startsWith("{")) {
+            return MediaFetchState.Error(
+                title = "Invalid Extractor API Response",
+                message = "Your Extractor API URL returned a web page (HTML) instead of JSON. Please clear it in Settings or enter a real Cobalt / yt-dlp JSON endpoint.",
+                canUseDemo = false,
+                canOpenWebExtractor = true,
+                targetUrl = canonicalUrl
+            )
+        }
+
+        val json = runCatching { JSONObject(trimmed) }.getOrNull()
+            ?: return MediaFetchState.Error(
+                title = "Invalid Extractor API Response",
+                message = "Could not read JSON from your Extractor API endpoint.",
+                canUseDemo = false,
+                canOpenWebExtractor = true,
+                targetUrl = canonicalUrl
+            )
+
         val status = json.optString("status").lowercase()
 
         if (status == "error") {
@@ -444,6 +581,7 @@ class MediaFetcherRepository {
             val directUrl = json.optString("url").trim()
             val fileName = json.optString("filename").ifBlank { "Video $shortcode" }
             val isAudio = fileName.endsWith(".mp3", true) || fileName.endsWith(".m4a", true)
+            val isImage = fileName.endsWith(".jpg", true) || fileName.endsWith(".jpeg", true) || fileName.endsWith(".png", true)
             return MediaFetchState.Success(
                 ReelMetadata(
                     canonicalUrl = canonicalUrl,
@@ -451,13 +589,16 @@ class MediaFetcherRepository {
                     shortcode = shortcode,
                     title = fileName.substringBeforeLast('.').replace('_', ' ').ifBlank { "Video $shortcode" },
                     creatorHandle = "@extractor",
-                    caption = "Extracted via Cobalt-compatible API — ready to download directly to Downloads & Gallery.",
-                    durationSeconds = 30,
-                    baseSizeBytes1080p = 14_000_000L,
+                    caption = "Extracted via Cobalt-compatible API — ready to save to Downloads & Gallery.",
+                    durationSeconds = if (isImage) 0 else 30,
+                    baseSizeBytes1080p = if (isImage) 850_000L else 14_000_000L,
+                    thumbnailUrl = if (isImage) directUrl else null,
                     thumbnailResName = if (isAudio) "img_reel_music" else "img_reel_tech",
-                    videoUrl1080p = if (isAudio) null else directUrl,
-                    videoUrl720p = if (isAudio) null else directUrl,
+                    videoUrl1080p = if (isAudio || isImage) null else directUrl,
+                    videoUrl720p = if (isAudio || isImage) null else directUrl,
                     audioUrlMp3 = if (isAudio) directUrl else null,
+                    imageUrl = if (isImage) directUrl else null,
+                    isImagePost = isImage,
                     isDemo = false
                 )
             )
@@ -472,22 +613,25 @@ class MediaFetcherRepository {
                     val type = item.optString("type").lowercase()
                     val url = item.optString("url").trim()
                     if (url.isNotBlank() && (type == "video" || i == 0)) {
-                        val thumb = item.optString("thumb").ifBlank { null }
+                        val isImage = type == "photo" || type == "image"
+                        val thumb = item.optString("thumb").ifBlank { if (isImage) url else null }
                         return MediaFetchState.Success(
                             ReelMetadata(
                                 canonicalUrl = canonicalUrl,
                                 originalUrl = originalUrl,
                                 shortcode = shortcode,
-                                title = "Video $shortcode",
+                                title = "Post $shortcode",
                                 creatorHandle = "@extractor",
                                 caption = "Extracted from carousel via Cobalt-compatible API.",
-                                durationSeconds = 30,
-                                baseSizeBytes1080p = 14_000_000L,
+                                durationSeconds = if (isImage) 0 else 30,
+                                baseSizeBytes1080p = if (isImage) 850_000L else 14_000_000L,
                                 thumbnailUrl = thumb,
                                 thumbnailResName = "img_reel_tech",
-                                videoUrl1080p = url,
-                                videoUrl720p = url,
+                                videoUrl1080p = if (isImage) null else url,
+                                videoUrl720p = if (isImage) null else url,
                                 audioUrlMp3 = json.optString("audio").ifBlank { null },
+                                imageUrl = if (isImage) url else null,
+                                isImagePost = isImage,
                                 isDemo = false
                             )
                         )
@@ -504,17 +648,19 @@ class MediaFetcherRepository {
         val audioMp3 = json.optString("audioUrlMp3").ifBlank {
             json.optString("audioUrl").ifBlank { null }
         }
+        val imageUrl = json.optString("imageUrl").ifBlank { null }
 
-        if (video1080 == null && video720 == null && audioMp3 == null) {
+        if (video1080 == null && video720 == null && audioMp3 == null && imageUrl == null) {
             return MediaFetchState.Error(
                 title = "No Media Stream Found",
-                message = "The Extractor API responded without direct video/audio streams. Try the Browser Extractor instead.",
+                message = "The Extractor API responded without direct video/photo/audio links.",
                 canUseDemo = false,
                 canOpenWebExtractor = true,
                 targetUrl = canonicalUrl
             )
         }
 
+        val isImageOnly = video1080 == null && video720 == null && audioMp3 == null && imageUrl != null
         return MediaFetchState.Success(
             ReelMetadata(
                 canonicalUrl = canonicalUrl,
@@ -524,14 +670,16 @@ class MediaFetcherRepository {
                 creatorHandle = json.optString("creatorHandle").ifBlank { "@creator" }.let {
                     if (it.startsWith("@")) it else "@$it"
                 },
-                caption = json.optString("caption").ifBlank { "Saved from social media" },
-                durationSeconds = json.optInt("durationSeconds", 30).coerceAtLeast(1),
-                baseSizeBytes1080p = json.optLong("fileSizeBytes", 14_500_000L).coerceAtLeast(250_000L),
-                thumbnailUrl = json.optString("thumbnailUrl").ifBlank { null },
+                caption = json.optString("caption").ifBlank { "Saved from Instagram" },
+                durationSeconds = if (isImageOnly) 0 else json.optInt("durationSeconds", 30).coerceAtLeast(1),
+                baseSizeBytes1080p = json.optLong("fileSizeBytes", if (isImageOnly) 850_000L else 14_500_000L).coerceAtLeast(80_000L),
+                thumbnailUrl = json.optString("thumbnailUrl").ifBlank { imageUrl },
                 thumbnailResName = "img_reel_tech",
                 videoUrl1080p = video1080,
                 videoUrl720p = video720,
                 audioUrlMp3 = audioMp3,
+                imageUrl = imageUrl,
+                isImagePost = isImageOnly,
                 isDemo = false
             )
         )
@@ -543,15 +691,16 @@ class MediaFetcherRepository {
         val rawFileName = uri?.rawPath?.substringAfterLast('/')?.substringBefore('?').orEmpty()
         val ext = rawFileName.substringAfterLast('.', "mp4").lowercase()
         val isAudio = ext in setOf("mp3", "m4a", "wav")
+        val isImage = ext in setOf("jpg", "jpeg", "png", "webp")
         val readableTitle = rawFileName
             .substringBeforeLast('.')
             .replace('_', ' ')
             .replace('-', ' ')
             .trim()
             .replaceFirstChar { it.uppercase() }
-            .ifBlank { "HD Media $shortcode" }
+            .ifBlank { "Media $shortcode" }
 
-        val contentLength = probeContentLength(url) ?: 12_000_000L
+        val contentLength = probeContentLength(url) ?: if (isImage) 900_000L else 12_000_000L
 
         return MediaFetchState.Success(
             ReelMetadata(
@@ -561,17 +710,31 @@ class MediaFetcherRepository {
                 title = readableTitle,
                 creatorHandle = "@$host",
                 caption = "Direct high-quality ${ext.uppercase()} link ready to save directly into your device Gallery.",
-                durationSeconds = 30,
+                durationSeconds = if (isImage) 0 else 30,
                 baseSizeBytes1080p = contentLength,
+                thumbnailUrl = if (isImage) url else null,
                 thumbnailResName = if (isAudio) "img_reel_music" else "img_reel_travel",
-                videoUrl1080p = if (isAudio) null else url,
-                videoUrl720p = if (isAudio) null else url,
+                videoUrl1080p = if (isAudio || isImage) null else url,
+                videoUrl720p = if (isAudio || isImage) null else url,
                 audioUrlMp3 = if (isAudio) url else null,
+                imageUrl = if (isImage) url else null,
                 suggestedCategory = if (isAudio) "Music" else "Tech",
                 isDemo = false,
-                isDirectMedia = true
+                isDirectMedia = true,
+                isImagePost = isImage
             )
         )
+    }
+
+    private fun buildCleanTitle(caption: String, contentKind: String, shortcode: String): String {
+        val fallback = "${contentKind.replaceFirstChar { it.uppercase() }} $shortcode"
+        return caption
+            .lineSequence()
+            .firstOrNull { it.isNotBlank() }
+            ?.take(58)
+            ?.trim()
+            ?.ifBlank { fallback }
+            ?: fallback
     }
 
     private fun probeContentLength(url: String): Long? = runCatching {
@@ -588,6 +751,10 @@ class MediaFetcherRepository {
             Regex(""""playable_url_quality_hd"\s*:\s*"([^"]+)""""),
             Regex(""""video_url"\s*:\s*"([^"]+)""""),
             Regex(""""playable_url"\s*:\s*"([^"]+)""""),
+            Regex(""""browser_native_hd_url"\s*:\s*"([^"]+)""""),
+            Regex(""""browser_native_sd_url"\s*:\s*"([^"]+)""""),
+            // Instagram video_versions array URL entry
+            Regex(""""video_versions"\s*:\s*\[\s*\{[^}]*"url"\s*:\s*"([^"]+)""""),
             Regex("""property=["']og:video:secure_url["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""property=["']og:video["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
             Regex("""<video[^>]+src=["']([^"']+\.mp4[^"']*)["']""", RegexOption.IGNORE_CASE)
@@ -659,7 +826,6 @@ class MediaFetcherRepository {
             .replace("""\u002f""", "/")
             .replace("""\u002F""", "/")
         s = unescapeHtmlEntities(s)
-        // Decode any remaining \uXXXX sequences cleanly
         s = Regex("""\\u([0-9a-fA-F]{4})""").replace(s) { m ->
             m.groupValues[1].toInt(16).toChar().toString()
         }
@@ -678,7 +844,9 @@ class MediaFetcherRepository {
     private fun resolveFetchEndpoint(baseUrl: String): String? {
         val cleaned = baseUrl.trim().trimEnd('/')
         if (cleaned.isEmpty()) return null
-        // Allow direct Cobalt root URLs or explicit /api/... endpoints without breaking either!
+        if (!cleaned.startsWith("https://", true) && !cleaned.startsWith("http://", true)) {
+            return null
+        }
         return cleaned
     }
 }

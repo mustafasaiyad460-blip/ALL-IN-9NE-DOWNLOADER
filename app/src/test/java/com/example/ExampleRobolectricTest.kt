@@ -69,4 +69,20 @@ class ExampleRobolectricTest {
       (ytRes as MediaFetchState.Success).metadata.videoUrl1080p
     )
   }
+
+  @Test
+  fun `handles DOCTYPE HTML extractor response gracefully without crashing`() {
+    val fetcher = MediaFetcherRepository()
+    val htmlBody = "<!DOCTYPE html><html><head><title>Web Page</title></head><body>Hi</body></html>"
+    val res = fetcher.parseExtractorJson(
+      htmlBody,
+      "https://www.instagram.com/reel/DhIpReuIxvC/",
+      "https://www.instagram.com/reel/DhIpReuIxvC/",
+      "DhIpReuIxvC"
+    )
+    assertTrue(res is MediaFetchState.Error)
+    val err = res as MediaFetchState.Error
+    assertTrue(err.message.contains("HTML", ignoreCase = true))
+    assertTrue(err.canOpenWebExtractor)
+  }
 }
