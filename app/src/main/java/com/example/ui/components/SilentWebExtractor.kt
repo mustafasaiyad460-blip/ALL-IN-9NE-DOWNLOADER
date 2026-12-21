@@ -38,7 +38,13 @@ fun SilentWebExtractor(
     val parsed = remember(targetUrl) { InstagramUrlParser.validateAndClean(targetUrl) }
     val candidateUrls = remember(targetUrl) {
         buildList {
-            if (parsed.isValid && !parsed.isWebPage && parsed.contentKind != "story") {
+            if (parsed.isValid && parsed.contentKind.startsWith("youtube")) {
+                if (parsed.contentKind == "youtube_short") {
+                    add("https://www.youtube.com/shorts/${parsed.shortcode}")
+                }
+                add("https://www.youtube.com/watch?v=${parsed.shortcode}")
+                add("https://www.youtube.com/embed/${parsed.shortcode}")
+            } else if (parsed.isValid && !parsed.isWebPage && parsed.contentKind != "story") {
                 add("https://www.instagram.com/reel/${parsed.shortcode}/embed/captioned/")
                 add("https://www.instagram.com/p/${parsed.shortcode}/embed/captioned/")
             }
@@ -180,10 +186,13 @@ fun SilentWebExtractor(
                             webView.stopLoading()
                             webView.destroy()
                         }
-                        val reason = if (sawLoginWall || parsed.contentKind == "story") {
-                            "Instagram asked for login or this ${parsed.contentKind} is private/expired. You can tap \"Open Browser Extractor\" to sign in and save it."
-                        } else {
-                            "Could not capture the stream automatically. Tap \"Open Browser Extractor\" to play it once and download, or add a working Cobalt / yt-dlp JSON API in Settings."
+                        val reason = when {
+                            parsed.contentKind.startsWith("youtube") ->
+                                "YouTube protected this stream from direct capture. Add a Cobalt or yt-dlp JSON API URL in Settings for instant 1080p/720p/MP3 downloads, or tap \"Open Browser Extractor\"."
+                            sawLoginWall || parsed.contentKind == "story" ->
+                                "Instagram asked for login or this ${parsed.contentKind} is private/expired. You can tap \"Open Browser Extractor\" to sign in and save it."
+                            else ->
+                                "Could not capture the stream automatically. Tap \"Open Browser Extractor\" to play it once and download, or add a working Cobalt / yt-dlp JSON API in Settings."
                         }
                         onFailed(reason)
                     }
@@ -208,7 +217,10 @@ fun SilentWebExtractor(
                         val unquoted = JSONObject("{\"v\":$rawJson}").optString("v")
                         val obj = JSONObject(unquoted)
                         val title = obj.optString("title")
-                        if (title.isNotBlank() && !title.equals("Instagram", true)) {
+                        if (title.isNotBlank() &&
+                            !title.equals("Instagram", true) &&
+                            !title.equals("YouTube", true)
+                        ) {
                             bestTitle = title
                         }
                         if (obj.optBoolean("loginWall")) sawLoginWall = true

@@ -12,6 +12,15 @@ object InstagramUrlParser {
         "www.instagr.am"
     )
 
+    private val YOUTUBE_HOSTS = setOf(
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+        "youtu.be",
+        "www.youtu.be"
+    )
+
     private val TRACKING_PARAM_KEYS = setOf(
         "igsh",
         "igshid",
@@ -26,7 +35,10 @@ object InstagramUrlParser {
         "img_index",
         "hl",
         "ref",
-        "s"
+        "s",
+        "si",
+        "feature",
+        "pp"
     )
 
     private val DIRECT_VIDEO_EXTENSIONS = setOf("mp4", "m4v", "webm", "mov")
@@ -64,6 +76,16 @@ object InstagramUrlParser {
         }.getOrDefault(false)
     }
 
+    private val YOUTUBE_PATH_REGEX =
+        Regex("^/(shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:/.*)?$")
+
+    private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+
+    fun isYouTubeHost(host: String?): Boolean {
+        val h = host?.lowercase()?.trim() ?: return false
+        return h in YOUTUBE_HOSTS
+    }
+
     fun isInstagramHost(host: String?): Boolean {
         val h = host?.lowercase()?.trim() ?: return false
         return h in ALLOWED_HOSTS
@@ -86,7 +108,11 @@ object InstagramUrlParser {
             ?: if (trimmed.startsWith("instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("www.instagram.com", ignoreCase = true) ||
                 trimmed.startsWith("m.instagram.com", ignoreCase = true) ||
-                trimmed.startsWith("instagr.am", ignoreCase = true)
+                trimmed.startsWith("instagr.am", ignoreCase = true) ||
+                trimmed.startsWith("youtube.com", ignoreCase = true) ||
+                trimmed.startsWith("www.youtube.com", ignoreCase = true) ||
+                trimmed.startsWith("m.youtube.com", ignoreCase = true) ||
+                trimmed.startsWith("youtu.be", ignoreCase = true)
             ) {
                 "https://$trimmed"
             } else {
@@ -126,6 +152,59 @@ object InstagramUrlParser {
             )
         }
 
+        // YouTube Videos, Shorts, youtu.be, Live & Music links
+        if (host in YOUTUBE_HOSTS) {
+            val queryParams = uri.rawQuery.orEmpty()
+                .split("&")
+                .filter { it.isNotBlank() }
+                .associate { pair ->
+                    val k = pair.substringBefore("=")
+                    val v = pair.substringAfter("=", "")
+                    k to v
+                }
+            val removedYtParams = queryParams.keys
+                .filter { it.lowercase() in TRACKING_PARAM_KEYS || it.lowercase().startsWith("utm_") }
+                .distinct()
+
+            var videoId: String? = null
+            var isShort = false
+
+            if (host == "youtu.be" || host == "www.youtu.be") {
+                val seg = path.trim('/').substringBefore('/')
+                if (YOUTUBE_ID_REGEX.matches(seg)) videoId = seg
+            } else {
+                val match = YOUTUBE_PATH_REGEX.matchEntire(path)
+                if (match != null) {
+                    val segKind = match.groupValues[1].lowercase()
+                    videoId = match.groupValues[2]
+                    isShort = segKind == "shorts"
+                } else {
+                    val vParam = queryParams["v"].orEmpty()
+                    if (YOUTUBE_ID_REGEX.matches(vParam)) videoId = vParam
+                }
+            }
+
+            if (videoId == null) {
+                return UrlValidationResult(
+                    isValid = false,
+                    errorMessage = "YouTube link must point to a video or Short (/watch?v=..., /shorts/..., or youtu.be/...)."
+                )
+            }
+
+            val canonicalUrl = if (isShort) {
+                "https://www.youtube.com/shorts/$videoId"
+            } else {
+                "https://www.youtube.com/watch?v=$videoId"
+            }
+            return UrlValidationResult(
+                isValid = true,
+                canonicalUrl = canonicalUrl,
+                shortcode = videoId,
+                removedParams = removedYtParams,
+                contentKind = if (isShort) "youtube_short" else "youtube_video"
+            )
+        }
+
         if (host !in ALLOWED_HOSTS) {
             if (host.contains('.')) {
                 val safeId = (host.substringBefore('.') + "_" + path.substringAfterLast('/'))
@@ -143,7 +222,7 @@ object InstagramUrlParser {
             }
             return UrlValidationResult(
                 isValid = false,
-                errorMessage = "Paste a valid Instagram Reel, Post, Story, or direct .mp4 / .mp3 URL."
+                errorMessage = "Paste a valid Instagram Reel/Post/Story, YouTube Video/Short, or direct .mp4 / .mp3 URL."
             )
         }
 
@@ -230,6 +309,12 @@ object InstagramUrlParser {
     }
 
     fun looksLikeInstagramUrl(text: String?): Boolean {
+        if (text.isNullOrBlank()) return false
+        val res = validateAndClean(text)
+        return res.isValid && !res.isWebPage && !res.contentKind.startsWith("youtube")
+    }
+
+    fun looksLikeSupportedSocialUrl(text: String?): Boolean {
         if (text.isNullOrBlank()) return false
         val res = validateAndClean(text)
         return res.isValid && !res.isWebPage

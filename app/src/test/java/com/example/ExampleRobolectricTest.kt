@@ -85,4 +85,74 @@ class ExampleRobolectricTest {
     assertTrue(err.message.contains("HTML", ignoreCase = true))
     assertTrue(err.canOpenWebExtractor)
   }
+
+  @Test
+  fun `parses YouTube player response qualities and adaptive audio`() {
+    val fetcher = MediaFetcherRepository()
+    val playerJson = """
+      {
+        "videoDetails": {
+          "title": "Sample YouTube Video",
+          "author": "TestCreator",
+          "shortDescription": "Demo description",
+          "lengthSeconds": "125",
+          "thumbnail": {
+            "thumbnails": [
+              {"url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"}
+            ]
+          }
+        },
+        "streamingData": {
+          "formats": [
+            {"height": 360, "mimeType": "video/mp4; codecs=\"avc1\"", "url": "https://cdn.example/360.mp4", "contentLength": "4000000"},
+            {"height": 720, "mimeType": "video/mp4; codecs=\"avc1\"", "url": "https://cdn.example/720.mp4", "contentLength": "9000000"},
+            {"height": 1080, "mimeType": "video/mp4; codecs=\"avc1\"", "url": "https://cdn.example/1080.mp4", "contentLength": "18000000"}
+          ],
+          "adaptiveFormats": [
+            {"mimeType": "audio/mp4; codecs=\"mp4a\"", "bitrate": 128000, "url": "https://cdn.example/audio128.m4a"}
+          ]
+        }
+      }
+    """.trimIndent()
+
+    val res = fetcher.parseYouTubePlayerResponse(
+      playerJson = playerJson,
+      canonicalUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      originalUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      videoId = "dQw4w9WgXcQ",
+      isShort = false
+    )
+    assertTrue(res is MediaFetchState.Success)
+    val meta = (res as MediaFetchState.Success).metadata
+    assertEquals("Sample YouTube Video", meta.title)
+    assertEquals("@TestCreator", meta.creatorHandle)
+    assertEquals(125, meta.durationSeconds)
+    assertEquals("https://cdn.example/1080.mp4", meta.videoUrl1080p)
+    assertEquals("https://cdn.example/720.mp4", meta.videoUrl720p)
+    assertEquals("https://cdn.example/audio128.m4a", meta.audioUrlMp3)
+  }
+
+  @Test
+  fun `returns recoverable error when YouTube formats are ciphered`() {
+    val fetcher = MediaFetcherRepository()
+    val cipheredJson = """
+      {
+        "videoDetails": {"title": "Protected", "author": "Channel", "lengthSeconds": "45"},
+        "streamingData": {
+          "formats": [
+            {"height": 720, "mimeType": "video/mp4", "signatureCipher": "s=abc&url=https://example.com"}
+          ]
+        }
+      }
+    """.trimIndent()
+    val res = fetcher.parseYouTubePlayerResponse(
+      playerJson = cipheredJson,
+      canonicalUrl = "https://www.youtube.com/shorts/AbCdEfGh123",
+      originalUrl = "https://www.youtube.com/shorts/AbCdEfGh123",
+      videoId = "AbCdEfGh123",
+      isShort = true
+    )
+    assertTrue(res is MediaFetchState.Error)
+    assertTrue((res as MediaFetchState.Error).canOpenWebExtractor)
+  }
 }

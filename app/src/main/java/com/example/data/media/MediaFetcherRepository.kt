@@ -154,7 +154,37 @@ class MediaFetcherRepository {
             )
         }
 
-        // 4. Always try on-device public Instagram extraction (Reels, Posts, Stories) — even if backend returned HTML!
+        // 4. YouTube Videos & Shorts extraction (metadata via oEmbed + direct streams from player response)
+        if (validation.contentKind == "youtube_video" || validation.contentKind == "youtube_short") {
+            val ytResult = fetchYouTubeDirect(
+                canonicalUrl = validation.canonicalUrl,
+                originalUrl = rawUrl.trim(),
+                videoId = validation.shortcode,
+                isShort = validation.contentKind == "youtube_short"
+            )
+            if (ytResult is MediaFetchState.Success) {
+                return@withContext ytResult
+            }
+            return@withContext if (ytResult is MediaFetchState.Error) {
+                val note = if (backendError != null &&
+                    backendError.title.contains("Invalid Extractor", ignoreCase = true)
+                ) {
+                    "${ytResult.message}\n\nNote: Your Extractor API URL in Settings returned HTML instead of JSON, so it was skipped."
+                } else {
+                    ytResult.message
+                }
+                ytResult.copy(message = note, canOpenWebExtractor = true, targetUrl = validation.canonicalUrl)
+            } else {
+                backendError ?: MediaFetchState.Error(
+                    title = "Could Not Extract YouTube Video",
+                    message = "YouTube requires a Cobalt / yt-dlp JSON API or Browser Extractor for this video.",
+                    canOpenWebExtractor = true,
+                    targetUrl = validation.canonicalUrl
+                )
+            }
+        }
+
+        // 5. Always try on-device public Instagram extraction (Reels, Posts, Stories) — even if backend returned HTML!
         val directResult = fetchPublicInstagramDirect(
             canonicalUrl = validation.canonicalUrl,
             originalUrl = rawUrl.trim(),
@@ -406,12 +436,12 @@ class MediaFetcherRepository {
         originalUrl: String,
         shortcode: String
     ): MediaFetchState {
-        // Never POST to instagram.com if a user accidentally pasted it as an API endpoint
+        // Never POST to instagram.com or youtube.com if a user accidentally pasted it as an API endpoint
         val host = runCatching { URI(endpoint).host?.lowercase().orEmpty() }.getOrDefault("")
-        if (InstagramUrlParser.isInstagramHost(host)) {
+        if (InstagramUrlParser.isInstagramHost(host) || InstagramUrlParser.isYouTubeHost(host)) {
             return MediaFetchState.Error(
                 title = "Invalid Extractor API URL",
-                message = "The Extractor API URL in Settings cannot be instagram.com. Enter a Cobalt or yt-dlp JSON server URL, or leave it blank.",
+                message = "The Extractor API URL in Settings cannot be instagram.com or youtube.com. Enter a Cobalt or yt-dlp JSON server URL, or leave it blank.",
                 canOpenWebExtractor = true,
                 targetUrl = canonicalUrl
             )
@@ -681,6 +711,247 @@ class MediaFetcherRepository {
                 imageUrl = imageUrl,
                 isImagePost = isImageOnly,
                 isDemo = false
+            )
+        )
+    }
+
+    private fun fetchYouTubeDirect(
+        canonicalUrl: String,
+        originalUrl: String,
+        videoId: String,
+        isShort: Boolean
+    ): MediaFetchState {
+        // 1. Grab reliable public title, creator & HD thumbnail from YouTube oEmbed
+        var oembedTitle: String? = null
+        var oembedAuthor: String? = null
+        var oembedThumb = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+        runCatching {
+            val oembedUrl = "https://www.youtube.com/oembed?url=${java.net.URLEncoder.encode(canonicalUrl, "UTF-8")}&format=json"
+            val req = Request.Builder().url(oembedUrl).get().build()
+            httpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    if (body.trimStart().startsWith("{")) {
+                        val obj = JSONObject(body)
+                        oembedTitle = obj.optString("title").takeIf { it.isNotBlank() }
+                        oembedAuthor = obj.optString("author_name").takeIf { it.isNotBlank() }
+                        obj.optString("thumbnail_url").takeIf { it.startsWith("http") }?.let { oembedThumb = it }
+                    }
+                }
+            }
+        }
+
+        // 2. Fetch YouTube watch/shorts HTML and parse ytInitialPlayerResponse for plain MP4/audio streams
+        val pageUrls = buildList {
+            if (isShort) add("https://www.youtube.com/shorts/$videoId")
+            add("https://www.youtube.com/watch?v=$videoId")
+        }.distinct()
+
+        var lastNetworkError: String? = null
+        for (pageUrl in pageUrls) {
+            try {
+                val req = Request.Builder()
+                    .url(pageUrl)
+                    .header(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                    )
+                    .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    .header("Accept-Language", "en-US,en;q=0.9")
+                    .header("Cookie", "CONSENT=YES+1")
+                    .get()
+                    .build()
+
+                httpClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val html = resp.body?.string().orEmpty()
+                    val playerJson = extractYtInitialPlayerJson(html) ?: return@use
+                    val parsed = parseYouTubePlayerResponse(
+                        playerJson = playerJson,
+                        canonicalUrl = canonicalUrl,
+                        originalUrl = originalUrl,
+                        videoId = videoId,
+                        isShort = isShort,
+                        fallbackTitle = oembedTitle,
+                        fallbackAuthor = oembedAuthor,
+                        fallbackThumb = oembedThumb
+                    )
+                    if (parsed is MediaFetchState.Success) {
+                        return parsed
+                    }
+                }
+            } catch (_: UnknownHostException) {
+                lastNetworkError = "No internet connection. Check Wi-Fi or mobile data and try again."
+            } catch (_: SocketTimeoutException) {
+                lastNetworkError = "Connection to YouTube timed out. Please try again."
+            } catch (e: IOException) {
+                lastNetworkError = e.localizedMessage ?: "Network error while contacting YouTube."
+            }
+        }
+
+        if (lastNetworkError != null) {
+            return MediaFetchState.Error(
+                title = "Network Error",
+                message = lastNetworkError,
+                canUseDemo = false,
+                canOpenWebExtractor = true,
+                targetUrl = canonicalUrl
+            )
+        }
+
+        val kindLabel = if (isShort) "YouTube Short" else "YouTube Video"
+        return MediaFetchState.Error(
+            title = "$kindLabel Needs Extractor",
+            message = "YouTube protected this stream from direct download (cipher/adaptive stream). Add a Cobalt or yt-dlp JSON API URL in Settings for instant 1080p/720p/MP3 downloads, or use Browser Extractor.",
+            canUseDemo = false,
+            canOpenWebExtractor = true,
+            targetUrl = canonicalUrl
+        )
+    }
+
+    internal fun extractYtInitialPlayerJson(html: String): String? {
+        val marker = "var ytInitialPlayerResponse = "
+        val startIdx = html.indexOf(marker).takeIf { it >= 0 }
+            ?: html.indexOf("ytInitialPlayerResponse = ").takeIf { it >= 0 }
+                ?.let { it + "ytInitialPlayerResponse = ".length }
+                ?.let { return extractBalancedJsonObject(html, it) }
+            ?: return null
+        return extractBalancedJsonObject(html, startIdx + marker.length)
+    }
+
+    private fun extractBalancedJsonObject(text: String, startOffset: Int): String? {
+        val openIdx = text.indexOf('{', startOffset)
+        if (openIdx < 0) return null
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in openIdx until text.length) {
+            val c = text[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (c == '\\' && inString) {
+                escaped = true
+                continue
+            }
+            if (c == '"') {
+                inString = !inString
+                continue
+            }
+            if (!inString) {
+                if (c == '{') depth++
+                else if (c == '}') {
+                    depth--
+                    if (depth == 0) return text.substring(openIdx, i + 1)
+                }
+            }
+        }
+        return null
+    }
+
+    internal fun parseYouTubePlayerResponse(
+        playerJson: String,
+        canonicalUrl: String,
+        originalUrl: String,
+        videoId: String,
+        isShort: Boolean,
+        fallbackTitle: String? = null,
+        fallbackAuthor: String? = null,
+        fallbackThumb: String? = null
+    ): MediaFetchState {
+        val root = runCatching { JSONObject(playerJson) }.getOrNull()
+            ?: return MediaFetchState.Error(
+                title = "YouTube Parse Error",
+                message = "Could not read YouTube player metadata.",
+                canOpenWebExtractor = true,
+                targetUrl = canonicalUrl
+            )
+
+        val videoDetails = root.optJSONObject("videoDetails")
+        val title = videoDetails?.optString("title").orEmpty().ifBlank {
+            fallbackTitle ?: if (isShort) "YouTube Short $videoId" else "YouTube Video $videoId"
+        }
+        val author = videoDetails?.optString("author").orEmpty().ifBlank {
+            fallbackAuthor ?: "YouTube"
+        }.let { if (it.startsWith("@")) it else "@$it" }
+        val caption = videoDetails?.optString("shortDescription").orEmpty()
+            .ifBlank { "Saved from YouTube" }
+            .take(500)
+        val duration = videoDetails?.optString("lengthSeconds")?.toIntOrNull()?.coerceAtLeast(1) ?: 30
+        val thumb = videoDetails?.optJSONObject("thumbnail")?.optJSONArray("thumbnails")?.let { arr ->
+            if (arr.length() > 0) arr.optJSONObject(arr.length() - 1)?.optString("url") else null
+        }?.takeIf { it.startsWith("http") }
+            ?: fallbackThumb
+            ?: "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+
+        val streamingData = root.optJSONObject("streamingData")
+        val progressiveCandidates = mutableListOf<Pair<Int, Pair<String, Long>>>()
+
+        streamingData?.optJSONArray("formats")?.let { formats ->
+            for (i in 0 until formats.length()) {
+                val item = formats.optJSONObject(i) ?: continue
+                val directUrl = item.optString("url").trim()
+                val mime = item.optString("mimeType").lowercase()
+                if (directUrl.startsWith("http") && mime.contains("video/mp4")) {
+                    val height = item.optInt("height", 360)
+                    val contentLength = item.optString("contentLength").toLongOrNull() ?: 0L
+                    progressiveCandidates.add(height to (directUrl to contentLength))
+                }
+            }
+        }
+
+        // Also look for direct unencrypted audio stream in adaptiveFormats
+        var bestAudioUrl: String? = null
+        var bestAudioBitrate = -1
+        streamingData?.optJSONArray("adaptiveFormats")?.let { adaptive ->
+            for (i in 0 until adaptive.length()) {
+                val item = adaptive.optJSONObject(i) ?: continue
+                val directUrl = item.optString("url").trim()
+                val mime = item.optString("mimeType").lowercase()
+                if (directUrl.startsWith("http") && (mime.startsWith("audio/mp4") || mime.startsWith("audio/webm"))) {
+                    val bitrate = item.optInt("bitrate", 0)
+                    if (bitrate > bestAudioBitrate) {
+                        bestAudioBitrate = bitrate
+                        bestAudioUrl = directUrl
+                    }
+                }
+            }
+        }
+
+        if (progressiveCandidates.isEmpty() && bestAudioUrl == null) {
+            return MediaFetchState.Error(
+                title = "Stream Protected",
+                message = "YouTube did not expose a direct unencrypted MP4 URL for this video.",
+                canOpenWebExtractor = true,
+                targetUrl = canonicalUrl
+            )
+        }
+
+        val sorted = progressiveCandidates.sortedByDescending { it.first }
+        val bestVideo = sorted.firstOrNull()
+        val hd720Video = sorted.firstOrNull { it.first <= 720 } ?: bestVideo
+        val estSize = (bestVideo?.second?.second?.takeIf { it > 0L }
+            ?: (duration * 380_000L)).coerceAtLeast(350_000L)
+
+        return MediaFetchState.Success(
+            ReelMetadata(
+                canonicalUrl = canonicalUrl,
+                originalUrl = originalUrl,
+                shortcode = videoId,
+                title = title,
+                creatorHandle = author,
+                caption = caption,
+                durationSeconds = duration,
+                baseSizeBytes1080p = estSize,
+                thumbnailUrl = thumb,
+                thumbnailResName = if (isShort) "img_reel_tech" else "img_reel_travel",
+                videoUrl1080p = bestVideo?.second?.first,
+                videoUrl720p = hd720Video?.second?.first,
+                audioUrlMp3 = bestAudioUrl ?: bestVideo?.second?.first,
+                isDemo = false,
+                isDirectMedia = false,
+                refererUrl = "https://www.youtube.com/"
             )
         )
     }

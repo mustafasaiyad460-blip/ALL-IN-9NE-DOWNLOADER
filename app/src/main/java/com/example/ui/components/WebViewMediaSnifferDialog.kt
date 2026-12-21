@@ -83,6 +83,12 @@ internal fun isLikelyVideoStreamUrl(url: String): Boolean {
         // Segmented range chunks are incomplete on their own
         return false
     }
+    if (lower.contains("googlevideo.com/videoplayback")) {
+        if (lower.contains("range=") || lower.contains("mime=audio") || lower.contains("mime%3daudio")) {
+            return false
+        }
+        return lower.contains("mime=video%2fmp4") || lower.contains("mime=video/mp4")
+    }
     val path = runCatching { URI(lower).rawPath.orEmpty() }.getOrDefault(lower.substringBefore('?'))
     if (path.endsWith(".mp4") || path.endsWith(".m4v") || path.endsWith(".mov") || path.endsWith(".webm")) {
         return true

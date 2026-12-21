@@ -223,7 +223,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_urlInput.value.isNotBlank()) return
         val clip = Formatters.readClipboardText(appContext) ?: return
         if (clip == lastAutoPastedClip) return
-        if (InstagramUrlParser.looksLikeInstagramUrl(clip)) {
+        if (InstagramUrlParser.looksLikeSupportedSocialUrl(clip)) {
             lastAutoPastedClip = clip
             _urlInput.value = clip
             _validation.value = InstagramUrlParser.validateAndClean(clip)

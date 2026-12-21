@@ -138,4 +138,55 @@ class ExampleUnitTest {
         assertTrue(directImg.isValid)
         assertTrue(directImg.isDirectMedia)
     }
+
+    @Test
+    fun parsesYouTubeVideosShortsLiveAndMusicLinks() {
+        val longVid = InstagramUrlParser.validateAndClean("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc123&feature=share")
+        assertTrue(longVid.isValid)
+        assertEquals("youtube_video", longVid.contentKind)
+        assertEquals("dQw4w9WgXcQ", longVid.shortcode)
+        assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", longVid.canonicalUrl)
+        assertTrue(longVid.removedParams.contains("si"))
+
+        val shortUrl = InstagramUrlParser.validateAndClean("https://www.youtube.com/shorts/AbCdEfGh123?si=xyz")
+        assertTrue(shortUrl.isValid)
+        assertEquals("youtube_short", shortUrl.contentKind)
+        assertEquals("AbCdEfGh123", shortUrl.shortcode)
+        assertEquals("https://www.youtube.com/shorts/AbCdEfGh123", shortUrl.canonicalUrl)
+
+        val youtuBe = InstagramUrlParser.validateAndClean("https://youtu.be/dQw4w9WgXcQ?si=track")
+        assertTrue(youtuBe.isValid)
+        assertEquals("youtube_video", youtuBe.contentKind)
+        assertEquals("dQw4w9WgXcQ", youtuBe.shortcode)
+
+        val live = InstagramUrlParser.validateAndClean("https://www.youtube.com/live/ZxCvBnMlK98")
+        assertTrue(live.isValid)
+        assertEquals("youtube_video", live.contentKind)
+        assertEquals("ZxCvBnMlK98", live.shortcode)
+
+        val music = InstagramUrlParser.validateAndClean("https://music.youtube.com/watch?v=AbCdEfGh123")
+        assertTrue(music.isValid)
+        assertEquals("youtube_video", music.contentKind)
+        assertTrue(InstagramUrlParser.looksLikeSupportedSocialUrl("https://www.youtube.com/shorts/AbCdEfGh123"))
+        assertFalse(InstagramUrlParser.looksLikeInstagramUrl("https://www.youtube.com/shorts/AbCdEfGh123"))
+    }
+
+    @Test
+    fun filtersYouTubeGooglevideoChunksCorrectly() {
+        assertTrue(
+            com.example.ui.components.isLikelyVideoStreamUrl(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&mime=video%2Fmp4&itag=22"
+            )
+        )
+        assertFalse(
+            com.example.ui.components.isLikelyVideoStreamUrl(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&mime=video%2Fmp4&range=0-65535"
+            )
+        )
+        assertFalse(
+            com.example.ui.components.isLikelyVideoStreamUrl(
+                "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=123&mime=audio%2Fmp4&itag=140"
+            )
+        )
+    }
 }

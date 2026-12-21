@@ -180,7 +180,7 @@ fun HomeScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "Reels, Posts & Stories",
+                                        text = "Reels, Posts, Stories & YT",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 1,
@@ -258,7 +258,7 @@ fun HomeScreen(
                         onValueChange = onUrlChanged,
                         placeholder = {
                             Text(
-                                text = "Instagram Reel, Post, Story or .mp4 URL",
+                                text = "Instagram or YouTube link / .mp4",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                                 maxLines = 1,
@@ -332,6 +332,10 @@ fun HomeScreen(
                                     Text(
                                         text = when {
                                             result.isDirectMedia -> "Direct HD media ready • Auto-saves to Gallery"
+                                            result.contentKind == "youtube_short" ->
+                                                "Valid YouTube Short • ID ${result.shortcode}"
+                                            result.contentKind == "youtube_video" ->
+                                                "Valid YouTube Video • ID ${result.shortcode}"
                                             result.contentKind == "story" ->
                                                 "Valid Story${result.storyUsername?.let { " • @$it" } ?: ""}"
                                             result.contentKind == "post" ->
@@ -423,7 +427,7 @@ fun HomeScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = "Saves Reels, Posts & Stories instantly with zero extra taps",
+                                text = "Saves Reels, Posts, Stories & YouTube automatically",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
